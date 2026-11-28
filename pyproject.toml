@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "VisionPolarityPicker"
+version = "0.1.0"
+description = "Vision-based seismic P/SH polarity picker with multi-gain variable-area wiggle rendering, SH-coda augmentation, label-noise-robust training, and MC-Dropout UQ"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.9"
+authors = [
+    {name = "Ahmad Mohammadi"},
+]
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "torch>=2.0",
+    "timm>=0.9",
+    "h5py>=3.8",
+    "matplotlib>=3.7",
+    "scikit-learn>=1.3",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0",
+    "pandas>=2.0",
+    "seaborn>=0.12",
+]
+
+[tool.setuptools.packages.find]
+include = ["VisionPolarityPicker*"]

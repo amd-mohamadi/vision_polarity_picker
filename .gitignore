@@ -1,0 +1,31 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+
+# Data & training outputs
+data/
+checkpoints/
+runs/
+outputs/
+*.hdf5
+*.h5
+*.pt
+*.pth
+*.ckpt
+
+# Reference repos cloned locally
+phase_picker/
+polarity_picker/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
