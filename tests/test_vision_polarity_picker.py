@@ -416,9 +416,15 @@ def test_multi_scale_renderer_and_cross_scale_model():
     assert img_pos.shape == (4, 3, 120, 256)
     assert torch.all(torch.isfinite(img_pos))
 
-    # Exact symmetry when pos_color == neg_color
+    # Exact symmetry when pos_color == neg_color (including causal noise-floor gating)
     sym_renderer = MultiScaleWiggleRenderer(
-        img_h=120, img_w=256, pos_color=(0.5, 0.5, 0.5), neg_color=(0.5, 0.5, 0.5), normalize=False
+        img_h=120,
+        img_w=256,
+        gain_micro=1.0,
+        noise_floor_k=2.5,
+        pos_color=(0.5, 0.5, 0.5),
+        neg_color=(0.5, 0.5, 0.5),
+        normalize=False,
     )
     a = sym_renderer(wf)
     b = sym_renderer(-wf)
@@ -431,7 +437,7 @@ def test_multi_scale_renderer_and_cross_scale_model():
         fb = torch.flip(b[:, :, r0:r1, :], dims=[2])
         torch.testing.assert_close(fa, fb, atol=1e-4, rtol=1e-4)
 
-    # 2. GPUPolarityAugmentor with 800-sample macro window & 256-sample Medium onset target
+    # 2. GPUPolarityAugmentor with 800-sample macro window, pre-ringing & 256-sample Medium onset target
     X, Y = _make_synthetic_catalog(n=16, seed=11)
     aug_ms = GPUPolarityAugmentor(
         training_mode=True,
@@ -443,6 +449,8 @@ def test_multi_scale_renderer_and_cross_scale_model():
         noise_class_coda_frac=0.0,
         sh_coda_prob=0.0,
         time_stretch_prob=0.0,
+        pre_ring_prob=0.5,
+        preserve_iters=1,
         random_shift_min=-8,
         random_shift_max=8,
     )

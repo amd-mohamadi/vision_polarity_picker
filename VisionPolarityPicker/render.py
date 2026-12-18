@@ -128,6 +128,7 @@ class MultiGainWiggleRenderer(nn.Module):
         self.register_buffer("neg_rgb", torch.tensor(neg_color, dtype=torch.float32).view(1, 3, 1, 1, 1), persistent=False)
         self.register_buffer("ink_rgb", torch.tensor(ink_color, dtype=torch.float32).view(1, 3, 1, 1, 1), persistent=False)
         self.register_buffer("zero_rgb", torch.tensor((0.88, 0.88, 0.88), dtype=torch.float32).view(1, 3, 1, 1, 1), persistent=False)
+        self.register_buffer("corr_rgb", torch.tensor((0.84, 0.84, 0.82), dtype=torch.float32).view(1, 3, 1, 1, 1), persistent=False)
         self.register_buffer("div_rgb", torch.tensor((0.76, 0.76, 0.76), dtype=torch.float32).view(1, 3, 1, 1, 1), persistent=False)
 
         self.register_buffer("mean", torch.tensor(IMAGENET_MEAN, dtype=torch.float32).view(1, 3, 1, 1), persistent=False)
@@ -168,6 +169,10 @@ class MultiGainWiggleRenderer(nn.Module):
 
         return torch.stack([b0, b1, b2], dim=1)  # (B, 3, W)
 
+    def _compute_band_thresholds(self, wf: torch.Tensor, tr: torch.Tensor) -> torch.Tensor | None:
+        """Optional per-band causal noise-floor thresholds ``(B, 3, 1)`` in ``[0, 1]``."""
+        return None
+
     def forward(self, wf: torch.Tensor, normalize: bool | None = None) -> torch.Tensor:
         """Render waveforms into RGB images.
 
@@ -193,8 +198,10 @@ class MultiGainWiggleRenderer(nn.Module):
             raise ValueError(f"Expected 2D or 3D waveform tensor, got shape {tuple(wf.shape)}")
 
         orig_dtype = wf_2d.dtype
+        wf_f = wf_2d.float()
         # Perform raster math in float32 for crisp anti-aliasing even under bfloat16/fp16 autocast
-        tr = self._prepare_bands(wf_2d.float())  # (B, 3, W)
+        tr = self._prepare_bands(wf_f)  # (B, 3, W)
+        thresh = self._compute_band_thresholds(wf_f, tr)  # None or (B, 3, 1)
         B, _, W = tr.shape
 
         prev = torch.cat([tr[..., :1], tr[..., :-1]], dim=-1)
@@ -212,21 +219,41 @@ class MultiGainWiggleRenderer(nn.Module):
         alpha_stroke = (1.0 - dist / self.stroke).clamp(0.0, 1.0)  # (B, 3, band_h, W)
 
         # Variable-area fill with exact vertical mirror symmetry around self.center
+        # When causal noise-floor thresholds are provided, red/blue fill activates only
+        # outside the +/-noise_floor corridor so pre-arrival micro-jitters stay visually quiet.
+        alpha_corr: torch.Tensor | None = None
+        if thresh is not None:
+            t_4d = thresh.unsqueeze(2)  # (B, 3, 1, 1)
+            corr_px = t_4d * self.half_amp
+            alpha_corr = (corr_px - (rows - self.center).abs() + 0.5).clamp(0.0, 1.0) * 0.45
+            y_corr_top = self.center - corr_px
+            y_corr_bot = self.center + corr_px
+        else:
+            t_4d = None
+            y_corr_top = self.center
+            y_corr_bot = self.center
+
         if self.fill_alpha > 0.0:
             y_val_4d = y_val.unsqueeze(2)
             pos_top = (rows - y_val_4d + 0.5).clamp(0.0, 1.0)
-            pos_bot = (self.center - rows + 0.5).clamp(0.0, 1.0)
-            alpha_pos = pos_top * pos_bot * (tr.unsqueeze(2) > 0.0).float() * self.fill_alpha
+            pos_bot = (y_corr_top - rows + 0.5).clamp(0.0, 1.0)
+            pos_gate = (tr.unsqueeze(2) > t_4d) if t_4d is not None else (tr.unsqueeze(2) > 0.0)
+            alpha_pos = pos_top * pos_bot * pos_gate.float() * self.fill_alpha
 
-            neg_top = (rows - self.center + 0.5).clamp(0.0, 1.0)
+            neg_top = (rows - y_corr_bot + 0.5).clamp(0.0, 1.0)
             neg_bot = (y_val_4d - rows + 0.5).clamp(0.0, 1.0)
-            alpha_neg = neg_top * neg_bot * (tr.unsqueeze(2) < 0.0).float() * self.fill_alpha
+            neg_gate = (tr.unsqueeze(2) < -t_4d) if t_4d is not None else (tr.unsqueeze(2) < 0.0)
+            alpha_neg = neg_top * neg_bot * neg_gate.float() * self.fill_alpha
         else:
             alpha_pos = torch.zeros_like(alpha_stroke)
             alpha_neg = torch.zeros_like(alpha_stroke)
 
         # Composite layers in (B, 3_rgb, 3_bands, band_h, W)
         canvas = self.bg_rgb.expand(B, 3, 3, self.band_h, W).clone()
+
+        if alpha_corr is not None:
+            ac = alpha_corr.unsqueeze(1)  # (B, 1, 3, band_h, 1)
+            canvas = canvas * (1.0 - ac) + self.corr_rgb * ac
 
         zm = self.zero_mask.unsqueeze(1)  # (1, 1, 1, band_h, 1)
         canvas = canvas * (1.0 - zm) + self.zero_rgb * zm
@@ -253,21 +280,27 @@ class MultiGainWiggleRenderer(nn.Module):
 
 
 class MultiScaleWiggleRenderer(MultiGainWiggleRenderer):
-    """Multi-perspective (Macro / Medium / Micro) variable-area RGB wiggle rasterizer.
+    """Multi-perspective (Macro / Medium / Micro) variable-area RGB wiggle rasterizer
+    with optional strictly causal pre-arrival noise-floor gating.
 
     Renders three distinct temporal zoom levels centered on the nominal arrival so the
     vision backbone and cross-scale Transformer simultaneously see:
 
     - **Band 0 — Macro Context (default 4.00 s = 800 samples @ 200 Hz, 1x unclipped):**
       Reveals true pre-arrival noise floor, main P-wave energy packet, and low-frequency
-      (2–5 Hz) first-motion swings. Exposes tiny pre-arrival blobs/filter pre-ringing.
+      (2–5 Hz) first-motion swings.
     - **Band 1 — Medium Arrival (default 1.28 s = 256 samples @ 200 Hz, 1x unclipped):**
       Preserves exact relative amplitude between pre-arrival fluctuations and the main
-      first half-cycle without heavy clipping distortion.
-    - **Band 2 — Micro Zoom (default 0.64 s = 128 samples @ 200 Hz, gentle ``gain_micro``):**
-      Magnifies sharp high-frequency (15–40 Hz) or emergent first breaks across wide pixel
-      spans while flooring normalization against the Medium peak so quiet pre-arrival noise
-      is not amplified to full scale.
+      first half-cycle without clipping distortion.
+    - **Band 2 — Micro Zoom (default 0.64 s = 128 samples @ 200 Hz, default 1.0x unclipped):**
+      Pure temporal zoom magnifying sharp first breaks while preserving true amplitude
+      ratios (no flat-top clipping of the main pulse).
+
+    When ``noise_floor_k > 0`` (default ``2.5``), estimates the robust pre-arrival noise
+    level ``sigma_pre = 1.4826 * median(|wf_pre|)`` strictly causally from the pre-arrival
+    Macro window ``[0.10*L, 0.41*L]`` (``[-1.60 s, -0.36 s]`` for ``L=800``), shades the
+    ``±k * sigma_pre`` corridor in neutral gray, and activates red/blue polarity fill only
+    where the waveform breaks cleanly above the pre-arrival noise floor.
 
     Maintains exact pixel-level vertical mirror symmetry under sign inversion ``x -> -x``.
     """
@@ -279,8 +312,10 @@ class MultiScaleWiggleRenderer(MultiGainWiggleRenderer):
         macro_len: int = 800,
         med_len: int = 256,
         micro_len: int = 128,
-        gain_micro: float = 2.0,
+        gain_micro: float = 1.0,
         micro_floor_frac: float = 0.35,
+        noise_floor_k: float = 2.5,
+        noise_floor_max: float = 0.70,
         stroke: float = 0.85,
         fill_alpha: float = 0.55,
         pos_color: tuple[float, float, float] = (0.88, 0.34, 0.28),
@@ -308,6 +343,9 @@ class MultiScaleWiggleRenderer(MultiGainWiggleRenderer):
         self.micro_len = int(micro_len)
         self.gain_micro = float(gain_micro)
         self.micro_floor_frac = float(micro_floor_frac)
+        self.noise_floor_k = float(noise_floor_k)
+        self.noise_floor_max = float(noise_floor_max)
+        self._last_denoms: torch.Tensor | None = None
 
     @staticmethod
     def _center_crop(wf: torch.Tensor, target_len: int) -> torch.Tensor:
@@ -349,7 +387,31 @@ class MultiScaleWiggleRenderer(MultiGainWiggleRenderer):
         b2 = torch.where(denom_micro > eps, micro_rs / (denom_micro + eps), torch.zeros_like(micro_rs))
         b2 = (b2 * self.gain_micro).clamp(-1.0, 1.0)
 
+        # Save per-band amplitude scale (unit in raw wf -> band coord) for noise-floor corridor
+        self._last_denoms = torch.stack(
+            [
+                macro_pk.clamp(min=eps),
+                med_pk.clamp(min=eps),
+                (denom_micro / max(self.gain_micro, eps)).clamp(min=eps),
+            ],
+            dim=1,
+        )  # (B, 3, 1)
         return torch.stack([b0, b1, b2], dim=1)
+
+    def _compute_band_thresholds(self, wf: torch.Tensor, tr: torch.Tensor) -> torch.Tensor | None:
+        """Compute strictly causal pre-arrival noise-floor thresholds ``(B, 3, 1)``."""
+        if self.noise_floor_k <= 0.0 or self._last_denoms is None:
+            return None
+        L = wf.shape[-1]
+        # Strictly pre-arrival slice skipping outer 10% taper and stopping well before pick jitter
+        i0 = int(round(0.10 * L))
+        i1 = max(i0 + 8, int(round(0.41 * L)))
+        pre = wf[:, i0:i1]
+        # Robust sigma via MAD around zero (exact even function of wf -> preserves x -> -x symmetry)
+        mad = torch.median(pre.abs(), dim=-1, keepdim=True).values  # (B, 1)
+        noise_amp = (self.noise_floor_k * 1.4826 * mad).unsqueeze(1)  # (B, 1, 1)
+        thresh = (noise_amp / self._last_denoms).clamp(0.0, self.noise_floor_max)
+        return thresh
 
 
 def render_polarity_wiggle_uint8(

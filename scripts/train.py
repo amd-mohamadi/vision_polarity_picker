@@ -40,7 +40,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--render-mode", type=str, default="multi_gain", choices=["multi_gain", "multi_scale"])
     p.add_argument("--band2-mode", type=str, default="causal_diff", choices=["causal_diff", "high_gain", "local_norm"])
     p.add_argument("--gain-mid", type=float, default=5.0)
-    p.add_argument("--gain-micro", type=float, default=2.0, help="Gain for Micro zoom band in multi_scale mode")
+    p.add_argument("--gain-micro", type=float, default=1.0, help="Gain for Micro zoom band in multi_scale mode (1.0 = unclipped)")
+    p.add_argument("--noise-floor-k", type=float, default=2.5, help="Causal pre-arrival MAD noise-floor multiplier in multi_scale renderer (0 = disable)")
+    p.add_argument("--pre-ring-prob", type=float, default=0.0, help="Probability of zero-phase bandpass pre-ringing augmentation during training")
+    p.add_argument("--preserve-iters", type=int, default=4, help="Sign-preservation decay iterations in GPU augmentor (lower lets pre-arrival ripples survive)")
     p.add_argument("--img-h", type=int, default=192)
     p.add_argument("--img-w", type=int, default=256)
     p.add_argument("--fpn-dim", type=int, default=128)
@@ -269,6 +272,8 @@ def main() -> None:
                 amp_sig_destructive_max=1.50,
                 sh_coda_prob=0.0,
                 time_stretch_prob=0.0,
+                pre_ring_prob=args.pre_ring_prob,
+                preserve_iters=args.preserve_iters,
                 taper_pct=20.0,
                 **win_kw,
             ).to(device)
@@ -288,6 +293,8 @@ def main() -> None:
                 amp_sig_destructive_max=1.20,
                 sh_coda_prob=0.0,
                 time_stretch_prob=0.0,
+                pre_ring_prob=args.pre_ring_prob,
+                preserve_iters=args.preserve_iters,
                 taper_pct=20.0,
                 **win_kw,
             ).to(device)
@@ -301,6 +308,8 @@ def main() -> None:
                 sh_coda_min_ratio=args.sh_coda_min_ratio,
                 sh_coda_max_ratio=args.sh_coda_max_ratio,
                 time_stretch_prob=args.time_stretch_prob,
+                pre_ring_prob=args.pre_ring_prob,
+                preserve_iters=args.preserve_iters,
                 **win_kw,
             ).to(device)
             val_aug = GPUPolarityAugmentor(
@@ -366,13 +375,13 @@ def main() -> None:
     print(f"Train samples: {len(train_ds)} | Val samples: {len(val_ds)}")
 
     loader_kwargs = dict(
-        batch_size=args.batch_size,
         num_workers=dl_workers,
         pin_memory=(device.type == "cuda"),
         persistent_workers=(dl_workers > 0),
     )
-    train_loader = DataLoader(train_ds, shuffle=True, drop_last=True, **loader_kwargs)
-    val_loader = DataLoader(val_ds, shuffle=False, **loader_kwargs)
+    train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, drop_last=True, **loader_kwargs)
+    val_bs = min(1024, args.batch_size * 2) if device.type == "cuda" else args.batch_size
+    val_loader = DataLoader(val_ds, batch_size=val_bs, shuffle=False, **loader_kwargs)
 
     model_cfg = dict(
         backbone_name=args.backbone,
@@ -384,6 +393,7 @@ def main() -> None:
         gain_mid=args.gain_mid,
         band2_mode=args.band2_mode,
         gain_micro=args.gain_micro,
+        noise_floor_k=args.noise_floor_k,
         fpn_dim=args.fpn_dim,
         transformer_layers=args.transformer_layers,
         transformer_heads=args.transformer_heads,

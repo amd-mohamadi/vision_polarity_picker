@@ -124,6 +124,8 @@ class GPUPolarityAugmentor(nn.Module):
         sh_coda_max_lead: int = 136,
         time_stretch_prob: float = 0.25,
         time_stretch_range: tuple[float, float] = (0.75, 1.35),
+        pre_ring_prob: float = 0.0,
+        preserve_iters: int = 4,
         taper_pct: float = 15.0,
     ):
         super().__init__()
@@ -166,8 +168,9 @@ class GPUPolarityAugmentor(nn.Module):
         self.amp_sig_destructive_max = float(amp_sig_destructive_max)
         self.destructive_boost = 1.35 if self.training_mode else 1.25
         self.fm_scale_decay = 0.70
-        self.preserve_iters = 4
+        self.preserve_iters = int(preserve_iters)
         self.destructive_iters = 4 if self.training_mode else 3
+        self.pre_ring_prob = float(pre_ring_prob) if self.training_mode else 0.0
 
         self.sh_coda_prob = float(sh_coda_prob)
         self.sh_coda_min_ratio = float(sh_coda_min_ratio)
@@ -558,6 +561,17 @@ class GPUPolarityAugmentor(nn.Module):
             self.grid_out.unsqueeze(0) - pick_idx.unsqueeze(1)
         ) / eff_factor.unsqueeze(1)
         clean_x = _linear_interp_1d(x_raw, raw_coords)
+        if self.pre_ring_prob > 0.0:
+            do_ring = is_signal & (self._rand((B,), device, generator) < self.pre_ring_prob)
+            fc_lo = self._uniform((B, 1), 1.5, 4.5, device, generator)
+            fc_hi = self._uniform((B, 1), 12.0, 25.0, device, generator)
+            freqs = self.noise_freqs.view(1, -1)
+            freqs_pos = freqs.clamp(min=1e-6)
+            hp = 1.0 / (1.0 + (fc_lo / freqs_pos).pow(6))
+            hp[:, 0] = 0.0
+            lp = 1.0 / (1.0 + (freqs / fc_hi).pow(6))
+            ringed = torch.fft.irfft(torch.fft.rfft(clean_x, dim=-1) * (hp * lp), n=L, dim=-1)
+            clean_x = torch.where(do_ring.unsqueeze(1), ringed, clean_x)
         clean_peak = clean_x.abs().amax(dim=-1, keepdim=True)
         clean_x = torch.where(clean_peak > 1e-8, clean_x / clean_peak.clamp(min=1e-8), clean_x)
 
