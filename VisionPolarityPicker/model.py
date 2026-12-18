@@ -21,11 +21,15 @@ from __future__ import annotations
 
 import math
 
+from typing import Literal
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from VisionPolarityPicker.render import Band2Mode, MultiGainWiggleRenderer
+from VisionPolarityPicker.render import Band2Mode, MultiGainWiggleRenderer, MultiScaleWiggleRenderer
+
+RenderMode = Literal["multi_gain", "multi_scale"]
 
 
 class ResBlock1D(nn.Module):
@@ -235,9 +239,14 @@ class VisionPolarityPicker(nn.Module):
         num_classes: int = 3,
         img_h: int = 192,
         img_w: int = 256,
+        render_mode: RenderMode = "multi_gain",
         gain_mid: float = 5.0,
         band2_mode: Band2Mode = "causal_diff",
         gain_band2: float | None = None,
+        macro_len: int = 800,
+        med_len: int = 256,
+        micro_len: int = 128,
+        gain_micro: float = 2.0,
         stroke: float = 0.85,
         fill_alpha: float = 0.55,
         fpn_dim: int = 128,
@@ -249,7 +258,10 @@ class VisionPolarityPicker(nn.Module):
         drop_path_rate: float = 0.1,
     ):
         super().__init__()
+        if render_mode not in ("multi_gain", "multi_scale"):
+            raise ValueError(f"Unsupported render_mode={render_mode!r}")
         self.backbone_name = backbone_name
+        self.render_mode: RenderMode = render_mode
         self.num_classes = int(num_classes)
         self.img_h = int(img_h)
         self.img_w = int(img_w)
@@ -259,16 +271,29 @@ class VisionPolarityPicker(nn.Module):
         self.use_onset_head = bool(use_onset_head)
         self.last_attention_weights: list[torch.Tensor] = []
 
-        self.renderer = MultiGainWiggleRenderer(
-            img_h=img_h,
-            img_w=img_w,
-            gain_mid=gain_mid,
-            band2_mode=band2_mode,
-            gain_band2=gain_band2,
-            stroke=stroke,
-            fill_alpha=fill_alpha,
-            normalize=True,
-        )
+        if self.render_mode == "multi_scale":
+            self.renderer: MultiGainWiggleRenderer = MultiScaleWiggleRenderer(
+                img_h=img_h,
+                img_w=img_w,
+                macro_len=macro_len,
+                med_len=med_len,
+                micro_len=micro_len,
+                gain_micro=gain_micro,
+                stroke=stroke,
+                fill_alpha=fill_alpha,
+                normalize=True,
+            )
+        else:
+            self.renderer = MultiGainWiggleRenderer(
+                img_h=img_h,
+                img_w=img_w,
+                gain_mid=gain_mid,
+                band2_mode=band2_mode,
+                gain_band2=gain_band2,
+                stroke=stroke,
+                fill_alpha=fill_alpha,
+                normalize=True,
+            )
 
         if backbone_name == "tiny_conv2d":
             self.backbone: nn.Module = TinyConv2DBackbone()
@@ -300,17 +325,34 @@ class VisionPolarityPicker(nn.Module):
 
         self.n_stages = len(chs)
 
-        # Row-preserving vertical collapse: keeps [1x, 5x, causal_diff] bands separate at every stage
-        self.laterals = nn.ModuleList(
-            [
-                nn.Sequential(
-                    nn.Conv1d(c * 2 * self.n_bands, fpn_dim, kernel_size=1, bias=False),
-                    nn.GroupNorm(8, fpn_dim),
-                    nn.GELU(),
-                )
-                for c in chs
-            ]
-        )
+        if self.render_mode == "multi_scale":
+            # Per-band vertical collapse preserving Upper (+Up) vs Lower (-Down) halves inside each scale.
+            # Each band yields (4 * C, W_s) -> independent top-down 1D FPN per scale, then cross-scale Transformer.
+            self.laterals = nn.ModuleList(
+                [
+                    nn.Sequential(
+                        nn.Conv1d(c * 4, fpn_dim, kernel_size=1, bias=False),
+                        nn.GroupNorm(8, fpn_dim),
+                        nn.GELU(),
+                    )
+                    for c in chs
+                ]
+            )
+            self.scale_embed = nn.Parameter(torch.zeros(1, self.n_bands, 1, fpn_dim))
+            nn.init.normal_(self.scale_embed, mean=0.0, std=0.02)
+        else:
+            # Row-preserving vertical collapse: keeps [1x, 5x, causal_diff] bands separate at every stage
+            self.laterals = nn.ModuleList(
+                [
+                    nn.Sequential(
+                        nn.Conv1d(c * 2 * self.n_bands, fpn_dim, kernel_size=1, bias=False),
+                        nn.GroupNorm(8, fpn_dim),
+                        nn.GELU(),
+                    )
+                    for c in chs
+                ]
+            )
+            self.scale_embed = None
         self.fpn_blocks = nn.ModuleList([ResBlock1D(fpn_dim, fpn_dim, k=5) for _ in range(self.n_stages)])
 
         # CLS-token Transformer operating on stride-4 time tokens (64 tokens for W=256)
@@ -351,6 +393,20 @@ class VisionPolarityPicker(nn.Module):
         mx = F.adaptive_max_pool2d(feat, (self.n_bands, w))
         return torch.cat([avg, mx], dim=1).flatten(1, 2)
 
+    def _collapse_rows_per_band(self, feat: torch.Tensor) -> torch.Tensor:
+        """Collapse each vertical perspective band while keeping Upper (+Up) vs Lower (-Down) halves separate.
+
+        Returns shape ``(B * n_bands, 4 * C, W_s)`` so each temporal scale runs its own
+        aligned 1D FPN without mixing mismatched timestamps across Macro / Medium / Micro.
+        """
+        B, C, _, w = feat.shape
+        # Pool to 2 vertical halves per band (top half = positive excursions, bottom half = negative)
+        avg = F.adaptive_avg_pool2d(feat, (self.n_bands * 2, w)).view(B, C, self.n_bands, 2, w)
+        mx = F.adaptive_max_pool2d(feat, (self.n_bands * 2, w)).view(B, C, self.n_bands, 2, w)
+        # (B, n_bands, 2_pool, 2_half, C, w) -> (B * n_bands, 4 * C, w)
+        combined = torch.stack([avg, mx], dim=2).permute(0, 3, 2, 4, 1, 5).reshape(B * self.n_bands, 4 * C, w)
+        return combined
+
     def render(self, x: torch.Tensor, normalize: bool = False) -> torch.Tensor:
         """Render waveform tensor ``(B, 1, L)`` or ``(B, L)`` into RGB image ``(B, 3, H, W)``."""
         return self.renderer(x, normalize=normalize)
@@ -389,26 +445,54 @@ class VisionPolarityPicker(nn.Module):
         B, _, _, W = img.shape
 
         feats = self.backbone(img)
-        lat = [proj(self._collapse_rows(f)) for proj, f in zip(self.laterals, feats)]
 
-        # Top-down 1D FPN fusion down to highest-resolution stage (stride-4 -> W/4 tokens)
-        p = self.fpn_blocks[-1](lat[-1])
-        for i in range(self.n_stages - 2, -1, -1):
-            p = F.interpolate(p, size=lat[i].shape[-1], mode="linear", align_corners=False)
-            p = self.fpn_blocks[i](p + lat[i])
+        if self.render_mode == "multi_scale":
+            lat = [proj(self._collapse_rows_per_band(f)) for proj, f in zip(self.laterals, feats)]
+            p = self.fpn_blocks[-1](lat[-1])
+            for i in range(self.n_stages - 2, -1, -1):
+                p = F.interpolate(p, size=lat[i].shape[-1], mode="linear", align_corners=False)
+                p = self.fpn_blocks[i](p + lat[i])
 
-        # Auxiliary onset localization curve at full pixel width W
-        onset_logits: torch.Tensor | None = None
-        if self.use_onset_head:
-            h = F.interpolate(p, size=W // 2, mode="linear", align_corners=False)
-            h = self.onset_up1(h)
-            h = F.interpolate(h, size=W, mode="linear", align_corners=False)
-            h = self.onset_up2(h)
-            onset_logits = self.onset_head(h)
+            T_band = p.shape[-1]
+            p_bands = p.view(B, self.n_bands, self.fpn_dim, T_band)  # (B, 3, D, W/4)
 
-        # CLS-token Transformer over stride-4 temporal tokens
-        seq = p.permute(0, 2, 1)  # (B, T, fpn_dim)
-        seq = self.pos_encoder(seq)
+            # Auxiliary onset localization on the Medium perspective band (index 1, 1.28 s @ 200 Hz)
+            onset_logits: torch.Tensor | None = None
+            if self.use_onset_head:
+                p_med = p_bands[:, 1]
+                h = F.interpolate(p_med, size=W // 2, mode="linear", align_corners=False)
+                h = self.onset_up1(h)
+                h = F.interpolate(h, size=W, mode="linear", align_corners=False)
+                h = self.onset_up2(h)
+                onset_logits = self.onset_head(h)
+
+            # Cross-Scale Transformer: add shared relative-time PE per scale + learned scale embedding
+            seq_bands = p_bands.permute(0, 1, 3, 2)  # (B, 3, T_band, D)
+            seq_flat = self.pos_encoder(seq_bands.reshape(B * self.n_bands, T_band, self.fpn_dim))
+            seq_bands = seq_flat.view(B, self.n_bands, T_band, self.fpn_dim) + self.scale_embed
+            seq = seq_bands.reshape(B, self.n_bands * T_band, self.fpn_dim)  # (B, 3*T_band, D)
+        else:
+            lat = [proj(self._collapse_rows(f)) for proj, f in zip(self.laterals, feats)]
+
+            # Top-down 1D FPN fusion down to highest-resolution stage (stride-4 -> W/4 tokens)
+            p = self.fpn_blocks[-1](lat[-1])
+            for i in range(self.n_stages - 2, -1, -1):
+                p = F.interpolate(p, size=lat[i].shape[-1], mode="linear", align_corners=False)
+                p = self.fpn_blocks[i](p + lat[i])
+
+            # Auxiliary onset localization curve at full pixel width W
+            onset_logits = None
+            if self.use_onset_head:
+                h = F.interpolate(p, size=W // 2, mode="linear", align_corners=False)
+                h = self.onset_up1(h)
+                h = F.interpolate(h, size=W, mode="linear", align_corners=False)
+                h = self.onset_up2(h)
+                onset_logits = self.onset_head(h)
+
+            # CLS-token Transformer over stride-4 temporal tokens
+            seq = p.permute(0, 2, 1)  # (B, T, fpn_dim)
+            seq = self.pos_encoder(seq)
+
         cls = self.cls_token.expand(B, -1, -1)
         seq_with_cls = torch.cat([cls, seq], dim=1)
 
@@ -441,8 +525,13 @@ def create_model(
     num_classes: int = 3,
     img_h: int = 192,
     img_w: int = 256,
+    render_mode: RenderMode = "multi_gain",
     gain_mid: float = 5.0,
     band2_mode: Band2Mode = "causal_diff",
+    macro_len: int = 800,
+    med_len: int = 256,
+    micro_len: int = 128,
+    gain_micro: float = 2.0,
     fpn_dim: int = 128,
     transformer_layers: int = 2,
     transformer_heads: int = 4,
@@ -456,8 +545,13 @@ def create_model(
         num_classes=num_classes,
         img_h=img_h,
         img_w=img_w,
+        render_mode=render_mode,
         gain_mid=gain_mid,
         band2_mode=band2_mode,
+        macro_len=macro_len,
+        med_len=med_len,
+        micro_len=micro_len,
+        gain_micro=gain_micro,
         fpn_dim=fpn_dim,
         transformer_layers=transformer_layers,
         transformer_heads=transformer_heads,

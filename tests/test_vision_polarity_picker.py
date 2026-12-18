@@ -11,6 +11,7 @@ import torch
 import torch.nn.functional as F
 
 from VisionPolarityPicker.dataset import PolarityEvalDataset, PolarityTrainDataset, make_onset_gaussian
+from VisionPolarityPicker.gpu_augment import GPUPolarityAugmentor, RawPolarityDataset
 from VisionPolarityPicker.losses import (
     GeneralizedCrossEntropyLoss,
     PolarityMultiTaskLoss,
@@ -18,7 +19,11 @@ from VisionPolarityPicker.losses import (
     find_suspected_label_errors,
 )
 from VisionPolarityPicker.model import VisionPolarityPicker, create_model
-from VisionPolarityPicker.render import MultiGainWiggleRenderer, render_polarity_wiggle_uint8
+from VisionPolarityPicker.render import (
+    MultiGainWiggleRenderer,
+    MultiScaleWiggleRenderer,
+    render_polarity_wiggle_uint8,
+)
 from VisionPolarityPicker.uq import (
     PolarityPredictor,
     causal_bandpass,
@@ -307,10 +312,190 @@ def test_convnextv2_pico_backbone_shapes():
     assert model.last_attention_weights[-1].shape[-1] == 65  # 1 CLS + 64 stride-4 time tokens
 
 
+def test_gpu_batched_augmentor_and_min_snr():
+    X, Y = _make_synthetic_catalog(n=24, seed=7)
+    snr = np.linspace(1.0, 20.0, 24, dtype=np.float32)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        h5_path = Path(tmp) / "synth_snr.hdf5"
+        with h5py.File(h5_path, "w") as f:
+            f.create_dataset("X", data=X)
+            f.create_dataset("Y", data=Y)
+            f.create_dataset("snr", data=snr)
+
+        ds_all = RawPolarityDataset(h5_path=str(h5_path))
+        ds_hi = RawPolarityDataset(h5_path=str(h5_path), min_snr=10.0)
+        assert len(ds_all) == 24
+        assert 0 < len(ds_hi) < 24
+
+    raw_x = torch.from_numpy(X[:16])
+    raw_y = torch.from_numpy(Y[:16])
+
+    # Training mode with 100% SH-coda injection
+    aug_train = GPUPolarityAugmentor(
+        training_mode=True,
+        noise_class_prob=0.0,
+        sh_coda_prob=1.0,
+        time_stretch_prob=0.5,
+        random_shift_min=-12,
+        random_shift_max=12,
+    )
+    x_aug, lbl_aug, onset_aug, meta_aug = aug_train(raw_x, raw_y)
+    assert x_aug.shape == (16, 1, 256)
+    assert torch.all(torch.isfinite(x_aug))
+    assert float(x_aug.abs().max().item()) <= 1.0 + 1e-5
+    assert lbl_aug.shape == (16, 3)
+    torch.testing.assert_close(lbl_aug.sum(dim=-1), torch.ones(16), atol=1e-5, rtol=1e-5)
+    assert onset_aug.shape == (16, 1, 256)
+    assert torch.all(meta_aug[:, 2] == 1.0)
+    for i in range(16):
+        pick_i = int(round(meta_aug[i, 1].item()))
+        assert int(torch.argmax(onset_aug[i, 0]).item()) == pick_i
+        pre_rms = float(torch.sqrt(torch.mean(x_aug[i, 0, max(0, pick_i - 64) : pick_i] ** 2)).item())
+        assert pre_rms > 0.01
+
+    # Noise class mode produces coda-only hard negatives and zero onset targets
+    aug_noise = GPUPolarityAugmentor(training_mode=True, noise_class_prob=1.0)
+    _, lbl_n, onset_n, meta_n = aug_noise(raw_x, raw_y)
+    assert torch.all(meta_n[:, 0] == 2.0)
+    assert torch.all(torch.argmax(lbl_n, dim=-1) == 2)
+    assert float(onset_n.abs().max().item()) == 0.0
+    assert torch.any(meta_n[:, 2] > 0.5), "Expected coda-only hard negatives"
+
+    # Deterministic eval mode with seeded generator
+    aug_eval = GPUPolarityAugmentor(training_mode=False, sh_coda_prob=0.5)
+    g1 = torch.Generator().manual_seed(123)
+    g2 = torch.Generator().manual_seed(123)
+    a = aug_eval(raw_x, raw_y, generator=g1)
+    b = aug_eval(raw_x, raw_y, generator=g2)
+    torch.testing.assert_close(a[0], b[0])
+    torch.testing.assert_close(a[1], b[1])
+    torch.testing.assert_close(a[2], b[2])
+    torch.testing.assert_close(a[3], b[3])
+
+    # Clean no-noise-aug fast-path with native class 2 (Noise) preserved
+    y_with_noise = raw_y.clone()
+    y_with_noise[-4:] = 2
+    aug_clean = GPUPolarityAugmentor(
+        training_mode=True,
+        noise_class_prob=0.0,
+        min_smoothing=0.0,
+        max_smoothing=0.0,
+        amp_lf_max=0.0,
+        amp_sig_max=0.0,
+        amp_hf_max=0.0,
+        sh_coda_prob=0.0,
+        time_stretch_prob=0.0,
+        random_shift_min=0,
+        random_shift_max=0,
+    )
+    xc, lc, oc, mc = aug_clean(raw_x, y_with_noise)
+    assert xc.shape == (16, 1, 256)
+    assert torch.all(mc[-4:, 0] == 2.0)
+    assert float(oc[-4:].abs().max().item()) == 0.0
+    assert torch.all(lc.amax(dim=-1) == 1.0), "Expected exact one-hot labels when smoothing=0"
+    assert torch.all(mc[:12, 1] == 156.0)
+
+    # End-to-end model + loss backward pass on GPU-augmented batch
+    model = create_model(backbone_name="tiny_conv2d", pretrained=False, fpn_dim=64)
+    crit = PolarityMultiTaskLoss(loss_type="sce")
+    cl, ol = model(x_aug)
+    loss_dict = crit(cl, ol, lbl_aug, onset_aug)
+    assert torch.isfinite(loss_dict["loss"])
+    loss_dict["loss"].backward()
+
+
+def test_multi_scale_renderer_and_cross_scale_model():
+    # 1. MultiScaleWiggleRenderer shapes & exact sign-flip vertical symmetry
+    renderer = MultiScaleWiggleRenderer(img_h=120, img_w=256, normalize=False)
+    torch.manual_seed(7)
+    wf = torch.randn(4, 1, 800) * 0.1
+    wf[:, :, 400:460] += torch.sin(torch.linspace(0, 6.0 * np.pi, 60)).view(1, 1, -1)
+    img_pos = renderer(wf)
+    img_neg = renderer(-wf)
+    assert img_pos.shape == (4, 3, 120, 256)
+    assert torch.all(torch.isfinite(img_pos))
+
+    # Exact symmetry when pos_color == neg_color
+    sym_renderer = MultiScaleWiggleRenderer(
+        img_h=120, img_w=256, pos_color=(0.5, 0.5, 0.5), neg_color=(0.5, 0.5, 0.5), normalize=False
+    )
+    a = sym_renderer(wf)
+    b = sym_renderer(-wf)
+    bh = 40
+    for band in range(3):
+        # Skip divider line at row 0 of bands 1 and 2
+        r0 = band * bh + (1 if band > 0 else 0)
+        r1 = (band + 1) * bh - (1 if band > 0 else 0)
+        fa = a[:, :, r0:r1, :]
+        fb = torch.flip(b[:, :, r0:r1, :], dims=[2])
+        torch.testing.assert_close(fa, fb, atol=1e-4, rtol=1e-4)
+
+    # 2. GPUPolarityAugmentor with 800-sample macro window & 256-sample Medium onset target
+    X, Y = _make_synthetic_catalog(n=16, seed=11)
+    aug_ms = GPUPolarityAugmentor(
+        training_mode=True,
+        window_pre=400,
+        window_post=400,
+        onset_length=256,
+        noise_class_prob=0.20,
+        noise_class_pure_frac=0.50,
+        noise_class_coda_frac=0.0,
+        sh_coda_prob=0.0,
+        time_stretch_prob=0.0,
+        random_shift_min=-8,
+        random_shift_max=8,
+    )
+    x_ms, lbl_ms, onset_ms, meta_ms = aug_ms(torch.from_numpy(X), torch.from_numpy(Y))
+    assert x_ms.shape == (16, 1, 800)
+    assert lbl_ms.shape == (16, 3)
+    assert onset_ms.shape == (16, 1, 256)
+    sig_idx = torch.where(meta_ms[:, 0] < 2.0)[0]
+    assert len(sig_idx) > 0
+    for i in sig_idx.tolist():
+        pk = int(round(meta_ms[i, 1].item()))
+        assert 0 <= pk < 256
+        assert int(torch.argmax(onset_ms[i, 0]).item()) == pk
+
+    # 3. Cross-Scale VisionPolarityPicker forward, backward, param split, and MC-Dropout UQ
+    model = create_model(
+        backbone_name="tiny_conv2d",
+        pretrained=False,
+        img_h=120,
+        img_w=256,
+        render_mode="multi_scale",
+        fpn_dim=64,
+        transformer_layers=2,
+        transformer_heads=4,
+    )
+    all_p = {id(p) for p in model.parameters()}
+    bb_p = {id(p) for p in model.backbone_parameters()}
+    hd_p = {id(p) for p in model.head_parameters()}
+    assert bb_p.isdisjoint(hd_p) and (bb_p | hd_p) == all_p
+
+    cl, ol = model(x_ms[:4])
+    assert cl.shape == (4, 3)
+    assert ol is not None and ol.shape == (4, 1, 256)
+    # 1 CLS token + 3 scales * 64 stride-4 tokens = 193
+    assert model.last_attention_weights[-1].shape[-1] == 1 + 3 * 64
+
+    crit = PolarityMultiTaskLoss(loss_type="kl")
+    loss_dict = crit(cl, ol, lbl_ms[:4], onset_ms[:4])
+    assert torch.isfinite(loss_dict["loss"])
+    loss_dict["loss"].backward()
+
+    uq = mc_dropout_predict(model, x_ms[:1], mc_iters=10, chunk_size=5)
+    assert uq["median_probs"].shape == (3,)
+    assert uq["cls_attention"] is not None and uq["cls_attention"].shape == (800,)
+    assert uq["onset_prob"] is not None and uq["onset_prob"].shape == (256,)
+
+
 if __name__ == "__main__":
     test_renderer_shapes_modes_and_exact_sign_symmetry()
     test_dataset_hdf5_and_sh_coda_augmentation()
     test_noisy_label_losses_and_error_audit()
     test_model_mc_dropout_calibration_causal_filter_and_viz()
     test_convnextv2_pico_backbone_shapes()
+    test_gpu_batched_augmentor_and_min_snr()
+    test_multi_scale_renderer_and_cross_scale_model()
     print("ALL TESTS PASSED")

@@ -24,6 +24,7 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 from VisionPolarityPicker.dataset import PolarityEvalDataset, PolarityTrainDataset
+from VisionPolarityPicker.gpu_augment import GPUPolarityAugmentor, RawPolarityDataset
 from VisionPolarityPicker.losses import PolarityMultiTaskLoss
 from VisionPolarityPicker.model import create_model
 from VisionPolarityPicker.uq import compute_ece, fit_temperature
@@ -36,8 +37,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--output-dir", type=str, default="runs/vpp_convnextv2", help="Output directory")
     p.add_argument("--backbone", type=str, default="convnextv2_pico.fcmae_ft_in1k")
     p.add_argument("--no-pretrained", action="store_true", help="Train backbone from scratch")
+    p.add_argument("--render-mode", type=str, default="multi_gain", choices=["multi_gain", "multi_scale"])
     p.add_argument("--band2-mode", type=str, default="causal_diff", choices=["causal_diff", "high_gain", "local_norm"])
     p.add_argument("--gain-mid", type=float, default=5.0)
+    p.add_argument("--gain-micro", type=float, default=2.0, help="Gain for Micro zoom band in multi_scale mode")
     p.add_argument("--img-h", type=int, default=192)
     p.add_argument("--img-w", type=int, default=256)
     p.add_argument("--fpn-dim", type=int, default=128)
@@ -53,6 +56,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--lambda-onset", type=float, default=0.5)
 
     # Augmentation & SH-coda controls
+    p.add_argument("--no-noise-aug", action="store_true", help="Disable all synthetic noise, SH-coda, time-stretch, and label smoothing")
+    p.add_argument("--base-aug", action="store_true", help="Match baseline 1D ResNet+Transformer Ross augmentation exactly (no SH-coda/time-stretch/HF noise; val amp_sig=0)")
+    p.add_argument("--include-raw-noise", action="store_true", help="Include native Y==2 Noise traces from HDF5 (if present)")
     p.add_argument("--sh-coda-prob", type=float, default=0.30, help="Fraction of signal samples with SH pre-pick P-coda")
     p.add_argument("--sh-coda-min-ratio", type=float, default=0.15)
     p.add_argument("--sh-coda-max-ratio", type=float, default=0.55)
@@ -70,6 +76,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--patience", type=int, default=7)
     p.add_argument("--num-workers", type=int, default=4)
     p.add_argument("--max-samples", type=int, default=None)
+    p.add_argument("--min-snr", type=float, default=None, help="Optional minimum SNR filter if HDF5 has 'snr' dataset")
+    p.add_argument("--augment-device", type=str, default="auto", choices=["auto", "gpu", "cpu"])
+    p.add_argument("--compile", action="store_true", help="Compile model with torch.compile for faster GPU training")
     p.add_argument("--amp", type=str, default="bf16", choices=["bf16", "fp16", "none"])
     p.add_argument("--seed", type=int, default=42)
     return p.parse_args()
@@ -89,9 +98,12 @@ def evaluate_loader(
     criterion: PolarityMultiTaskLoss,
     device: torch.device,
     amp_dtype: torch.dtype | None,
+    val_aug: GPUPolarityAugmentor | None = None,
+    val_seed: int = 42,
 ) -> tuple[dict[str, float], np.ndarray, np.ndarray]:
     model.eval()
     use_amp = amp_dtype is not None and device.type == "cuda"
+    val_gen = torch.Generator(device=device).manual_seed(int(val_seed)) if val_aug is not None else None
 
     total_loss = 0.0
     total_cls = 0.0
@@ -103,10 +115,20 @@ def evaluate_loader(
     all_is_sh = []
     onset_errs = []
 
-    for x, label_soft, onset_target, meta in loader:
-        x = x.to(device, non_blocking=True)
-        label_soft = label_soft.to(device, non_blocking=True)
-        onset_target = onset_target.to(device, non_blocking=True)
+    for batch in loader:
+        if val_aug is not None:
+            x_raw, y_raw = batch
+            x, label_soft, onset_target, meta = val_aug(
+                x_raw.to(device, non_blocking=True),
+                y_raw.to(device, non_blocking=True),
+                generator=val_gen,
+            )
+            meta_cpu = meta.cpu()
+        else:
+            x, label_soft, onset_target, meta_cpu = batch
+            x = x.to(device, non_blocking=True)
+            label_soft = label_soft.to(device, non_blocking=True)
+            onset_target = onset_target.to(device, non_blocking=True)
 
         with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
             class_logits, onset_logits = model(x)
@@ -118,13 +140,13 @@ def evaluate_loader(
         n_batches += 1
 
         all_logits.append(class_logits.float().cpu().numpy())
-        all_true.append(meta[:, 0].long().numpy())
-        all_is_sh.append(meta[:, 2].numpy() > 0.5)
+        all_true.append(meta_cpu[:, 0].long().numpy())
+        all_is_sh.append(meta_cpu[:, 2].numpy() > 0.5)
 
         if onset_logits is not None:
             pred_onset_idx = torch.argmax(onset_logits.float()[:, 0, :], dim=-1).cpu().numpy()
-            true_pick = meta[:, 1].numpy()
-            sig_mask = (meta[:, 0].numpy() < 2) & (true_pick >= 0)
+            true_pick = meta_cpu[:, 1].numpy()
+            sig_mask = (meta_cpu[:, 0].numpy() < 2) & (true_pick >= 0)
             if np.any(sig_mask):
                 onset_errs.extend(np.abs(pred_onset_idx[sig_mask] - true_pick[sig_mask]).tolist())
 
@@ -172,36 +194,182 @@ def main() -> None:
         amp_dtype = torch.bfloat16 if (args.amp == "bf16" and torch.cuda.is_bf16_supported()) else torch.float16
     use_scaler = amp_dtype == torch.float16
 
-    print(f"Device: {device} | AMP: {amp_dtype} | Backbone: {args.backbone}")
+    use_gpu_aug = (args.augment_device == "gpu") or (args.augment_device == "auto" and device.type == "cuda")
+    clean_mode = bool(args.no_noise_aug)
+    base_aug = bool(args.base_aug) and not clean_mode
+    aug_mode_str = "CLEAN" if clean_mode else ("BASE_1D" if base_aug else "FULL_SH")
+    is_ms = args.render_mode == "multi_scale"
+    win_pre = 400 if is_ms else 156
+    win_post = 400 if is_ms else 100
+    onset_len = args.img_w if is_ms else (win_pre + win_post)
+    print(
+        f"Device: {device} | AMP: {amp_dtype} | Backbone: {args.backbone} | Render: {args.render_mode} | "
+        f"AugDevice: {'gpu' if use_gpu_aug else 'cpu'} | AugMode: {aug_mode_str} | "
+        f"RawNoise: {args.include_raw_noise}"
+    )
 
-    train_ds = PolarityTrainDataset(
-        h5_path=args.train_h5,
-        max_samples=args.max_samples,
-        noise_class_prob=args.noise_class_prob,
-        random_shift_min=-args.random_shift,
-        random_shift_max=args.random_shift,
-        sh_coda_prob=args.sh_coda_prob,
-        sh_coda_min_ratio=args.sh_coda_min_ratio,
-        sh_coda_max_ratio=args.sh_coda_max_ratio,
-        time_stretch_prob=args.time_stretch_prob,
-    )
-    val_ds = PolarityEvalDataset(
-        h5_path=args.val_h5,
-        max_samples=(args.max_samples // 5) if args.max_samples else None,
-        noise_class_prob=args.noise_class_prob,
-        random_shift_min=-args.random_shift,
-        random_shift_max=args.random_shift,
-        sh_coda_prob=max(0.35, args.sh_coda_prob),
-        deterministic=True,
-        deterministic_seed=args.seed,
-    )
+    val_max = (args.max_samples // 5) if args.max_samples else None
+    if use_gpu_aug:
+        train_ds = RawPolarityDataset(
+            h5_path=args.train_h5,
+            max_samples=args.max_samples,
+            min_snr=args.min_snr,
+            include_noise_class=args.include_raw_noise,
+        )
+        val_ds = RawPolarityDataset(
+            h5_path=args.val_h5,
+            max_samples=val_max,
+            min_snr=args.min_snr,
+            include_noise_class=args.include_raw_noise,
+        )
+        win_kw = dict(window_pre=win_pre, window_post=win_post, onset_length=onset_len)
+        if clean_mode:
+            train_aug: GPUPolarityAugmentor | None = GPUPolarityAugmentor(
+                training_mode=True,
+                noise_class_prob=0.0,
+                min_smoothing=0.0,
+                max_smoothing=0.0,
+                random_shift_min=-args.random_shift,
+                random_shift_max=args.random_shift,
+                amp_lf_max=0.0,
+                amp_sig_max=0.0,
+                amp_hf_max=0.0,
+                sh_coda_prob=0.0,
+                time_stretch_prob=0.0,
+                **win_kw,
+            ).to(device)
+            val_aug: GPUPolarityAugmentor | None = GPUPolarityAugmentor(
+                training_mode=False,
+                noise_class_prob=0.0,
+                min_smoothing=0.0,
+                max_smoothing=0.0,
+                random_shift_min=-args.random_shift,
+                random_shift_max=args.random_shift,
+                amp_lf_max=0.0,
+                amp_sig_max=0.0,
+                amp_hf_max=0.0,
+                sh_coda_prob=0.0,
+                time_stretch_prob=0.0,
+                **win_kw,
+            ).to(device)
+        elif base_aug:
+            train_aug = GPUPolarityAugmentor(
+                training_mode=True,
+                noise_class_prob=0.20,
+                noise_class_pure_frac=0.50,
+                noise_class_coda_frac=0.0,
+                min_smoothing=0.0,
+                max_smoothing=0.45,
+                random_shift_min=-args.random_shift,
+                random_shift_max=args.random_shift,
+                amp_lf_max=0.30,
+                amp_sig_max=0.10,
+                amp_hf_max=0.0,
+                amp_sig_destructive_min=0.50,
+                amp_sig_destructive_max=1.50,
+                sh_coda_prob=0.0,
+                time_stretch_prob=0.0,
+                taper_pct=20.0,
+                **win_kw,
+            ).to(device)
+            val_aug = GPUPolarityAugmentor(
+                training_mode=False,
+                noise_class_prob=0.20,
+                noise_class_pure_frac=0.50,
+                noise_class_coda_frac=0.0,
+                min_smoothing=0.0,
+                max_smoothing=0.0,
+                random_shift_min=-args.random_shift,
+                random_shift_max=args.random_shift,
+                amp_lf_max=0.30,
+                amp_sig_max=0.0,
+                amp_hf_max=0.0,
+                amp_sig_destructive_min=0.40,
+                amp_sig_destructive_max=1.20,
+                sh_coda_prob=0.0,
+                time_stretch_prob=0.0,
+                taper_pct=20.0,
+                **win_kw,
+            ).to(device)
+        else:
+            train_aug = GPUPolarityAugmentor(
+                training_mode=True,
+                noise_class_prob=args.noise_class_prob,
+                random_shift_min=-args.random_shift,
+                random_shift_max=args.random_shift,
+                sh_coda_prob=args.sh_coda_prob,
+                sh_coda_min_ratio=args.sh_coda_min_ratio,
+                sh_coda_max_ratio=args.sh_coda_max_ratio,
+                time_stretch_prob=args.time_stretch_prob,
+                **win_kw,
+            ).to(device)
+            val_aug = GPUPolarityAugmentor(
+                training_mode=False,
+                noise_class_prob=args.noise_class_prob,
+                random_shift_min=-args.random_shift,
+                random_shift_max=args.random_shift,
+                amp_sig_max=0.05,
+                amp_hf_max=0.0,
+                amp_sig_destructive_min=0.40,
+                amp_sig_destructive_max=1.20,
+                sh_coda_prob=max(0.35, args.sh_coda_prob),
+                sh_coda_max_ratio=0.50,
+                **win_kw,
+            ).to(device)
+        dl_workers = min(args.num_workers, 2)
+    else:
+        win_kw = dict(window_pre=win_pre, window_post=win_post, onset_length=onset_len)
+        train_ds = PolarityTrainDataset(
+            h5_path=args.train_h5,
+            max_samples=args.max_samples,
+            min_snr=args.min_snr,
+            include_noise_class=args.include_raw_noise,
+            noise_class_prob=0.0 if clean_mode else (0.20 if base_aug else args.noise_class_prob),
+            noise_class_pure_frac=0.50 if base_aug else 0.35,
+            noise_class_coda_frac=0.0 if base_aug else 0.30,
+            min_smoothing=0.0 if (clean_mode or base_aug) else 0.02,
+            max_smoothing=0.0 if clean_mode else (0.45 if base_aug else 0.35),
+            random_shift_min=-args.random_shift,
+            random_shift_max=args.random_shift,
+            amp_lf_max=0.0 if clean_mode else 0.30,
+            amp_sig_max=0.0 if clean_mode else (0.10 if base_aug else 0.15),
+            amp_hf_max=0.0 if (clean_mode or base_aug) else 0.05,
+            sh_coda_prob=0.0 if (clean_mode or base_aug) else args.sh_coda_prob,
+            sh_coda_min_ratio=args.sh_coda_min_ratio,
+            sh_coda_max_ratio=args.sh_coda_max_ratio,
+            time_stretch_prob=0.0 if (clean_mode or base_aug) else args.time_stretch_prob,
+            taper_pct=20.0 if base_aug else 15.0,
+            **win_kw,
+        )
+        val_ds = PolarityEvalDataset(
+            h5_path=args.val_h5,
+            max_samples=val_max,
+            min_snr=args.min_snr,
+            include_noise_class=args.include_raw_noise,
+            noise_class_prob=0.0 if clean_mode else (0.20 if base_aug else args.noise_class_prob),
+            noise_class_pure_frac=0.50 if base_aug else 0.35,
+            noise_class_coda_frac=0.0 if base_aug else 0.30,
+            random_shift_min=-args.random_shift,
+            random_shift_max=args.random_shift,
+            amp_lf_max=0.0 if clean_mode else 0.30,
+            amp_sig_max=0.0 if (clean_mode or base_aug) else 0.05,
+            amp_hf_max=0.0,
+            sh_coda_prob=0.0 if (clean_mode or base_aug) else max(0.35, args.sh_coda_prob),
+            taper_pct=20.0 if base_aug else 15.0,
+            deterministic=True,
+            deterministic_seed=args.seed,
+            **win_kw,
+        )
+        train_aug = None
+        val_aug = None
+        dl_workers = args.num_workers
     print(f"Train samples: {len(train_ds)} | Val samples: {len(val_ds)}")
 
     loader_kwargs = dict(
         batch_size=args.batch_size,
-        num_workers=args.num_workers,
+        num_workers=dl_workers,
         pin_memory=(device.type == "cuda"),
-        persistent_workers=(args.num_workers > 0),
+        persistent_workers=(dl_workers > 0),
     )
     train_loader = DataLoader(train_ds, shuffle=True, drop_last=True, **loader_kwargs)
     val_loader = DataLoader(val_ds, shuffle=False, **loader_kwargs)
@@ -212,16 +380,18 @@ def main() -> None:
         num_classes=3,
         img_h=args.img_h,
         img_w=args.img_w,
+        render_mode=args.render_mode,
         gain_mid=args.gain_mid,
         band2_mode=args.band2_mode,
+        gain_micro=args.gain_micro,
         fpn_dim=args.fpn_dim,
         transformer_layers=args.transformer_layers,
         transformer_heads=args.transformer_heads,
         dropout_rate=args.dropout,
         use_onset_head=not args.no_onset_head,
     )
-    model = create_model(**model_cfg).to(device)
-    n_params = sum(p.numel() for p in model.parameters())
+    raw_model = create_model(**model_cfg).to(device)
+    n_params = sum(p.numel() for p in raw_model.parameters())
     print(f"Model parameters: {n_params / 1e6:.2f}M")
 
     criterion = PolarityMultiTaskLoss(
@@ -233,11 +403,12 @@ def main() -> None:
 
     optimizer = torch.optim.AdamW(
         [
-            {"params": list(model.backbone_parameters()), "lr": args.lr * args.backbone_lr_scale},
-            {"params": list(model.head_parameters()), "lr": args.lr},
+            {"params": list(raw_model.backbone_parameters()), "lr": args.lr * args.backbone_lr_scale},
+            {"params": list(raw_model.head_parameters()), "lr": args.lr},
         ],
         weight_decay=args.weight_decay,
     )
+    train_model = torch.compile(raw_model) if (args.compile and device.type == "cuda") else raw_model
 
     def lr_lambda(epoch: int) -> float:
         if epoch < args.warmup_epochs:
@@ -263,31 +434,39 @@ def main() -> None:
 
     for epoch in range(1, args.epochs + 1):
         t0 = time.time()
-        model.train()
+        train_model.train()
         running_loss = 0.0
         n_steps = 0
 
-        for x, label_soft, onset_target, _ in train_loader:
-            x = x.to(device, non_blocking=True)
-            label_soft = label_soft.to(device, non_blocking=True)
-            onset_target = onset_target.to(device, non_blocking=True)
+        for batch in train_loader:
+            if train_aug is not None:
+                x_raw, y_raw = batch
+                x, label_soft, onset_target, _ = train_aug(
+                    x_raw.to(device, non_blocking=True),
+                    y_raw.to(device, non_blocking=True),
+                )
+            else:
+                x, label_soft, onset_target, _ = batch
+                x = x.to(device, non_blocking=True)
+                label_soft = label_soft.to(device, non_blocking=True)
+                onset_target = onset_target.to(device, non_blocking=True)
 
             optimizer.zero_grad(set_to_none=True)
             use_amp = amp_dtype is not None and device.type == "cuda"
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                class_logits, onset_logits = model(x)
+                class_logits, onset_logits = train_model(x)
                 losses = criterion(class_logits, onset_logits, label_soft, onset_target)
                 loss = losses["loss"]
 
             if use_scaler:
                 scaler.scale(loss).backward()
                 scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
                 scaler.step(optimizer)
                 scaler.update()
             else:
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
                 optimizer.step()
 
             running_loss += float(loss.item())
@@ -295,7 +474,9 @@ def main() -> None:
 
         scheduler.step()
         train_loss = running_loss / max(1, n_steps)
-        val_m, val_logits, val_true = evaluate_loader(model, val_loader, criterion, device, amp_dtype)
+        val_m, val_logits, val_true = evaluate_loader(
+            raw_model, val_loader, criterion, device, amp_dtype, val_aug=val_aug, val_seed=args.seed
+        )
         elapsed = time.time() - t0
         lr_head = optimizer.param_groups[1]["lr"]
 
@@ -330,7 +511,7 @@ def main() -> None:
             torch.save(
                 {
                     "model_config": model_cfg,
-                    "state_dict": model.state_dict(),
+                    "state_dict": raw_model.state_dict(),
                     "temperature": cal_temp,
                     "epoch": epoch,
                     "val_metrics": val_m,

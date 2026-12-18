@@ -6,6 +6,10 @@ from VisionPolarityPicker.dataset import (
     PolarityTrainDataset,
     make_onset_gaussian,
 )
+from VisionPolarityPicker.gpu_augment import (
+    GPUPolarityAugmentor,
+    RawPolarityDataset,
+)
 from VisionPolarityPicker.losses import (
     GeneralizedCrossEntropyLoss,
     PolarityMultiTaskLoss,
@@ -19,6 +23,7 @@ from VisionPolarityPicker.model import (
 )
 from VisionPolarityPicker.render import (
     MultiGainWiggleRenderer,
+    MultiScaleWiggleRenderer,
     render_polarity_wiggle_uint8,
 )
 from VisionPolarityPicker.uq import (
@@ -34,9 +39,12 @@ from VisionPolarityPicker.uq import (
 __all__ = [
     "CLASS_NAMES",
     "MultiGainWiggleRenderer",
+    "MultiScaleWiggleRenderer",
     "render_polarity_wiggle_uint8",
     "PolarityTrainDataset",
     "PolarityEvalDataset",
+    "RawPolarityDataset",
+    "GPUPolarityAugmentor",
     "make_onset_gaussian",
     "SymmetricCrossEntropyLoss",
     "GeneralizedCrossEntropyLoss",

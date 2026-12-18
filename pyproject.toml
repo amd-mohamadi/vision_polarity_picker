@@ -31,3 +31,6 @@ dev = [
 
 [tool.setuptools.packages.find]
 include = ["VisionPolarityPicker*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -252,6 +252,106 @@ class MultiGainWiggleRenderer(nn.Module):
         return img.to(dtype=orig_dtype) if orig_dtype in (torch.float16, torch.bfloat16) else img
 
 
+class MultiScaleWiggleRenderer(MultiGainWiggleRenderer):
+    """Multi-perspective (Macro / Medium / Micro) variable-area RGB wiggle rasterizer.
+
+    Renders three distinct temporal zoom levels centered on the nominal arrival so the
+    vision backbone and cross-scale Transformer simultaneously see:
+
+    - **Band 0 — Macro Context (default 4.00 s = 800 samples @ 200 Hz, 1x unclipped):**
+      Reveals true pre-arrival noise floor, main P-wave energy packet, and low-frequency
+      (2–5 Hz) first-motion swings. Exposes tiny pre-arrival blobs/filter pre-ringing.
+    - **Band 1 — Medium Arrival (default 1.28 s = 256 samples @ 200 Hz, 1x unclipped):**
+      Preserves exact relative amplitude between pre-arrival fluctuations and the main
+      first half-cycle without heavy clipping distortion.
+    - **Band 2 — Micro Zoom (default 0.64 s = 128 samples @ 200 Hz, gentle ``gain_micro``):**
+      Magnifies sharp high-frequency (15–40 Hz) or emergent first breaks across wide pixel
+      spans while flooring normalization against the Medium peak so quiet pre-arrival noise
+      is not amplified to full scale.
+
+    Maintains exact pixel-level vertical mirror symmetry under sign inversion ``x -> -x``.
+    """
+
+    def __init__(
+        self,
+        img_h: int = 192,
+        img_w: int = 256,
+        macro_len: int = 800,
+        med_len: int = 256,
+        micro_len: int = 128,
+        gain_micro: float = 2.0,
+        micro_floor_frac: float = 0.35,
+        stroke: float = 0.85,
+        fill_alpha: float = 0.55,
+        pos_color: tuple[float, float, float] = (0.88, 0.34, 0.28),
+        neg_color: tuple[float, float, float] = (0.22, 0.49, 0.85),
+        bg_color: tuple[float, float, float] = (0.988, 0.988, 0.984),
+        ink_color: tuple[float, float, float] = (0.08, 0.08, 0.08),
+        normalize: bool = True,
+    ):
+        super().__init__(
+            img_h=img_h,
+            img_w=img_w,
+            gain_mid=1.0,
+            band2_mode="high_gain",
+            gain_band2=gain_micro,
+            stroke=stroke,
+            fill_alpha=fill_alpha,
+            pos_color=pos_color,
+            neg_color=neg_color,
+            bg_color=bg_color,
+            ink_color=ink_color,
+            normalize=normalize,
+        )
+        self.macro_len = int(macro_len)
+        self.med_len = int(med_len)
+        self.micro_len = int(micro_len)
+        self.gain_micro = float(gain_micro)
+        self.micro_floor_frac = float(micro_floor_frac)
+
+    @staticmethod
+    def _center_crop(wf: torch.Tensor, target_len: int) -> torch.Tensor:
+        L = wf.shape[-1]
+        if L <= target_len:
+            return wf
+        s = (L - target_len) // 2
+        return wf[:, s : s + target_len]
+
+    def _resample_to_w(self, seg: torch.Tensor) -> torch.Tensor:
+        if seg.shape[-1] == self.img_w:
+            return seg
+        return F.interpolate(
+            seg.unsqueeze(1),
+            size=self.img_w,
+            mode="linear",
+            align_corners=False,
+        ).squeeze(1)
+
+    def _prepare_bands(self, wf: torch.Tensor) -> torch.Tensor:
+        """Build 3 centered multi-scale normalized bands ``(B, 3, W)`` from ``(B, L)``."""
+        eps = 1e-8
+        seg_macro = self._center_crop(wf, self.macro_len)
+        seg_med = self._center_crop(wf, self.med_len)
+        seg_micro = self._center_crop(wf, self.micro_len)
+
+        macro_rs = self._resample_to_w(seg_macro)
+        med_rs = self._resample_to_w(seg_med)
+        micro_rs = self._resample_to_w(seg_micro)
+
+        macro_pk = macro_rs.abs().amax(dim=-1, keepdim=True)
+        b0 = torch.where(macro_pk > eps, macro_rs / (macro_pk + eps), torch.zeros_like(macro_rs)).clamp(-1.0, 1.0)
+
+        med_pk = med_rs.abs().amax(dim=-1, keepdim=True)
+        b1 = torch.where(med_pk > eps, med_rs / (med_pk + eps), torch.zeros_like(med_rs)).clamp(-1.0, 1.0)
+
+        micro_pk = micro_rs.abs().amax(dim=-1, keepdim=True)
+        denom_micro = torch.maximum(micro_pk, self.micro_floor_frac * med_pk)
+        b2 = torch.where(denom_micro > eps, micro_rs / (denom_micro + eps), torch.zeros_like(micro_rs))
+        b2 = (b2 * self.gain_micro).clamp(-1.0, 1.0)
+
+        return torch.stack([b0, b1, b2], dim=1)
+
+
 def render_polarity_wiggle_uint8(
     wf: np.ndarray | torch.Tensor,
     renderer: MultiGainWiggleRenderer | None = None,

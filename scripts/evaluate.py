@@ -41,6 +41,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--max-samples", type=int, default=None)
     p.add_argument("--random-shift", type=int, default=0, help="Pick jitter range during test (+/- samples)")
     p.add_argument("--amp-sig-max", type=float, default=0.05, help="Signal-band noise level during test")
+    p.add_argument("--no-noise-aug", action="store_true", help="Evaluate on clean waveforms (zero synthetic noise)")
+    p.add_argument("--base-aug", action="store_true", help="Match baseline 1D ResNet+Transformer Ross eval augmentation exactly (amp_sig=0, pure/destructive 50/50, taper=20%)")
+    p.add_argument("--include-raw-noise", action="store_true", help="Include native Y==2 Noise traces from HDF5")
     p.add_argument("--calibrate", action="store_true", help="Re-fit temperature on test logits for diagnostics")
     p.add_argument("--num-viz", type=int, default=20, help="Number of samples to visualize with MC-Dropout UQ")
     p.add_argument("--mc-iters", type=int, default=60, help="MC-Dropout passes per visualized sample")
@@ -116,16 +119,27 @@ def main() -> None:
     print(f"Loaded {args.checkpoint} (backbone={model_cfg['backbone_name']}, T={temperature:.3f})")
 
     # 1. Standard P-wave test benchmark (sh_coda_prob=0.0)
+    clean_eval = bool(args.no_noise_aug)
+    base_eval = bool(args.base_aug) and not clean_eval
+    is_ms = model_cfg.get("render_mode", "multi_gain") == "multi_scale"
+    win_kw = dict(window_pre=400, window_post=400, onset_length=int(model_cfg.get("img_w", 256))) if is_ms else {}
     ds_p = PolarityEvalDataset(
         h5_path=args.test_h5,
         max_samples=args.max_samples,
-        noise_class_prob=0.20,
+        include_noise_class=args.include_raw_noise,
+        noise_class_prob=0.0 if clean_eval else 0.20,
+        noise_class_pure_frac=0.50 if base_eval else 0.35,
+        noise_class_coda_frac=0.0 if base_eval else 0.30,
         random_shift_min=-args.random_shift,
         random_shift_max=args.random_shift,
-        amp_sig_max=args.amp_sig_max,
+        amp_lf_max=0.0 if clean_eval else 0.30,
+        amp_sig_max=0.0 if (clean_eval or base_eval) else args.amp_sig_max,
+        amp_hf_max=0.0,
         sh_coda_prob=0.0,
+        taper_pct=20.0 if base_eval else 15.0,
         deterministic=True,
         deterministic_seed=args.seed,
+        **win_kw,
     )
     res_p = run_split_eval(model, ds_p, device, temperature, args.batch_size, args.num_workers)
 
@@ -152,6 +166,7 @@ def main() -> None:
         sh_coda_prob=1.0,
         deterministic=True,
         deterministic_seed=args.seed + 1000,
+        **win_kw,
     )
     res_sh = run_split_eval(model, ds_sh, device, temperature, args.batch_size, args.num_workers)
     print("\n=== SH-Coda Stress Benchmark (pre-pick P-wave coda on 100% of signals) ===")

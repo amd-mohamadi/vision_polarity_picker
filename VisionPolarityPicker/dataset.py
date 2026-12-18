@@ -366,27 +366,50 @@ def _load_polarity_arrays(
     Y: np.ndarray | None = None,
     max_samples: int | None = None,
     indices: Sequence[int] | None = None,
+    min_snr: float | None = None,
+    include_noise_class: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Load ``(X, Y)`` signal samples (classes 0 and 1) from HDF5 or in-memory arrays."""
+    """Load ``(X, Y)`` samples from HDF5 or in-memory arrays.
+
+    By default loads only signal samples (classes ``0=Up`` and ``1=Down``). When
+    ``include_noise_class=True``, also retains native ``2=Noise`` rows from the dataset
+    (and uses balanced per-class slicing when ``max_samples`` is set).
+    """
     if h5_path is not None:
         import h5py
 
         with h5py.File(h5_path, "r") as f:
             x_arr = f["X"][()]
             y_arr = f["Y"][()]
+            snr_arr = f["snr"][()] if (min_snr is not None and "snr" in f) else None
     elif X is not None and Y is not None:
         x_arr = np.asarray(X)
         y_arr = np.asarray(Y)
+        snr_arr = None
     else:
         raise ValueError("Provide either h5_path or both X and Y arrays")
 
-    mask = (y_arr == 0) | (y_arr == 1)
+    sig_mask = (y_arr == 0) | (y_arr == 1)
+    if snr_arr is not None:
+        sig_mask &= snr_arr >= float(min_snr)
+    mask = (sig_mask | (y_arr == 2)) if include_noise_class else sig_mask
     valid_idx = np.where(mask)[0]
     if indices is not None:
         sel = np.asarray(indices, dtype=np.int64)
         valid_idx = valid_idx[sel]
-    if max_samples is not None:
-        valid_idx = valid_idx[: min(int(max_samples), len(valid_idx))]
+    if max_samples is not None and len(valid_idx) > int(max_samples):
+        n_lim = int(max_samples)
+        if include_noise_class:
+            y_valid = y_arr[valid_idx]
+            present = [c for c in (0, 1, 2) if np.any(y_valid == c)]
+            per_cls = max(1, n_lim // max(1, len(present)))
+            parts = []
+            for c in present:
+                c_idx = valid_idx[y_valid == c]
+                parts.append(c_idx[: min(per_cls, len(c_idx))])
+            valid_idx = np.sort(np.concatenate(parts))[:n_lim]
+        else:
+            valid_idx = valid_idx[:n_lim]
 
     x_t = torch.tensor(x_arr[valid_idx], dtype=torch.float32).unsqueeze(1)
     y_t = torch.tensor(y_arr[valid_idx], dtype=torch.long)
@@ -425,6 +448,7 @@ class PolarityTrainDataset(_PolarityAugmentationMixin, Dataset):
         raw_pick_index: int = 300,
         raw_fs_hz: float = 100.0,
         onset_sigma_px: float = 4.0,
+        onset_length: int | None = None,
         # Synthetic stationary noise controls
         amp_lf_max: float = 0.30,
         amp_sig_max: float = 0.15,
@@ -443,9 +467,17 @@ class PolarityTrainDataset(_PolarityAugmentationMixin, Dataset):
         taper_pct: float = 15.0,
         deterministic: bool = False,
         deterministic_seed: int = 42,
+        min_snr: float | None = None,
+        include_noise_class: bool = False,
     ):
         self.X, self.Y = _load_polarity_arrays(
-            h5_path=h5_path, X=X, Y=Y, max_samples=max_samples, indices=indices
+            h5_path=h5_path,
+            X=X,
+            Y=Y,
+            max_samples=max_samples,
+            indices=indices,
+            min_snr=min_snr,
+            include_noise_class=include_noise_class,
         )
         self.num_classes = int(num_classes)
         self.noise_class_prob = float(noise_class_prob)
@@ -464,6 +496,8 @@ class PolarityTrainDataset(_PolarityAugmentationMixin, Dataset):
         self.raw_pick_index = int(raw_pick_index)
         self.raw_fs_hz = float(raw_fs_hz)
         self.onset_sigma_px = float(onset_sigma_px)
+        self.onset_length = int(onset_length) if onset_length is not None else self.signal_length
+        self.onset_offset = (self.signal_length - self.onset_length) // 2
         self.taper_pct = float(taper_pct)
 
         self.fm_freq_pre = 30
@@ -546,7 +580,7 @@ class PolarityTrainDataset(_PolarityAugmentationMixin, Dataset):
 
             x_noisy = self._finalize_waveform(noisy)
             label = F.one_hot(torch.tensor(2, dtype=torch.long), num_classes=self.num_classes).float()
-            onset_target = make_onset_gaussian(self.signal_length, None)
+            onset_target = make_onset_gaussian(self.onset_length, None)
             meta = torch.tensor([2.0, -1.0, 0.0, 1.0], dtype=torch.float32)
             return x_noisy, label, onset_target, meta
 
@@ -597,15 +631,31 @@ class PolarityTrainDataset(_PolarityAugmentationMixin, Dataset):
         label = F.one_hot(torch.tensor(int(y), dtype=torch.long), num_classes=self.num_classes).float()
         label = label * (1.0 - smoothing) + smoothing / self.num_classes
 
-        onset_target = make_onset_gaussian(self.signal_length, pick_idx, sigma_px=self.onset_sigma_px)
+        onset_pick = float(pick_idx) - float(self.onset_offset)
+        onset_target = make_onset_gaussian(self.onset_length, onset_pick, sigma_px=self.onset_sigma_px)
         meta = torch.tensor(
-            [float(y), float(pick_idx), 1.0 if use_sh_coda else 0.0, noise_ratio],
+            [float(y), onset_pick, 1.0 if use_sh_coda else 0.0, noise_ratio],
             dtype=torch.float32,
         )
         return x_noisy, label, onset_target, meta
 
     def __getitem__(self, index: int):
         rng = self._rng_from_index(index)
+        y_native = int(self.Y[index].item())
+        if y_native == 2:
+            x_raw = self.X[index].clone()
+            random_shift = (
+                int(rng.integers(self.random_shift_min, self.random_shift_max + 1))
+                if self.random_shift_max > self.random_shift_min
+                else self.random_shift_min
+            )
+            clean_x = self._extract_window_upsampled(x_raw[0], random_shift, time_scale=1.0)
+            x_out = self._finalize_waveform(clean_x)
+            label = F.one_hot(torch.tensor(2, dtype=torch.long), num_classes=self.num_classes).float()
+            onset = make_onset_gaussian(self.onset_length, None)
+            meta = torch.tensor([2.0, -1.0, 0.0, 1.0], dtype=torch.float32)
+            return x_out, label, onset, meta
+
         roll = float(rng.random())
 
         if roll < self.noise_class_prob:
@@ -614,13 +664,13 @@ class PolarityTrainDataset(_PolarityAugmentationMixin, Dataset):
             if roll < p_pure:
                 x = self._make_pure_synthetic_noise(self.signal_length, rng=rng)
                 label = F.one_hot(torch.tensor(2, dtype=torch.long), num_classes=self.num_classes).float()
-                onset = make_onset_gaussian(self.signal_length, None)
+                onset = make_onset_gaussian(self.onset_length, None)
                 meta = torch.tensor([2.0, -1.0, 0.0, 1.0], dtype=torch.float32)
                 return x, label, onset, meta
             if roll < p_coda:
                 x = self._make_coda_only_noise(self.signal_length, exclude_index=index, rng=rng)
                 label = F.one_hot(torch.tensor(2, dtype=torch.long), num_classes=self.num_classes).float()
-                onset = make_onset_gaussian(self.signal_length, None)
+                onset = make_onset_gaussian(self.onset_length, None)
                 meta = torch.tensor([2.0, -1.0, 1.0, 1.0], dtype=torch.float32)
                 return x, label, onset, meta
 
@@ -663,6 +713,7 @@ class PolarityEvalDataset(_PolarityAugmentationMixin, Dataset):
         raw_pick_index: int = 300,
         raw_fs_hz: float = 100.0,
         onset_sigma_px: float = 4.0,
+        onset_length: int | None = None,
         amp_lf_max: float = 0.30,
         amp_sig_max: float = 0.05,
         amp_hf_max: float = 0.0,
@@ -676,9 +727,17 @@ class PolarityEvalDataset(_PolarityAugmentationMixin, Dataset):
         taper_pct: float = 15.0,
         deterministic: bool = True,
         deterministic_seed: int = 42,
+        min_snr: float | None = None,
+        include_noise_class: bool = False,
     ):
         self.X, self.Y = _load_polarity_arrays(
-            h5_path=h5_path, X=X, Y=Y, max_samples=max_samples, indices=indices
+            h5_path=h5_path,
+            X=X,
+            Y=Y,
+            max_samples=max_samples,
+            indices=indices,
+            min_snr=min_snr,
+            include_noise_class=include_noise_class,
         )
         self.num_classes = int(num_classes)
         self.noise_class_prob = float(noise_class_prob)
@@ -695,6 +754,8 @@ class PolarityEvalDataset(_PolarityAugmentationMixin, Dataset):
         self.raw_pick_index = int(raw_pick_index)
         self.raw_fs_hz = float(raw_fs_hz)
         self.onset_sigma_px = float(onset_sigma_px)
+        self.onset_length = int(onset_length) if onset_length is not None else self.signal_length
+        self.onset_offset = (self.signal_length - self.onset_length) // 2
         self.taper_pct = float(taper_pct)
 
         self.fm_freq_pre = 30
@@ -767,7 +828,7 @@ class PolarityEvalDataset(_PolarityAugmentationMixin, Dataset):
 
             x_noisy = self._finalize_waveform(noisy)
             label = F.one_hot(torch.tensor(2, dtype=torch.long), num_classes=self.num_classes).float()
-            onset = make_onset_gaussian(self.signal_length, None)
+            onset = make_onset_gaussian(self.onset_length, None)
             meta = torch.tensor([2.0, -1.0, 0.0, 1.0], dtype=torch.float32)
             return x_noisy, label, onset, meta
 
@@ -803,16 +864,32 @@ class PolarityEvalDataset(_PolarityAugmentationMixin, Dataset):
 
         x_noisy = self._finalize_waveform(noisy)
         label = F.one_hot(torch.tensor(int(y), dtype=torch.long), num_classes=self.num_classes).float()
-        onset = make_onset_gaussian(self.signal_length, pick_idx, sigma_px=self.onset_sigma_px)
+        onset_pick = float(pick_idx) - float(self.onset_offset)
+        onset = make_onset_gaussian(self.onset_length, onset_pick, sigma_px=self.onset_sigma_px)
         noise_ratio = 0.0 if fm_peak <= 1e-8 else float(np.clip((amp_sig + amp_coda) / (fm_peak + 1e-8), 0.0, 1.0))
         meta = torch.tensor(
-            [float(y), float(pick_idx), 1.0 if use_sh_coda else 0.0, noise_ratio],
+            [float(y), onset_pick, 1.0 if use_sh_coda else 0.0, noise_ratio],
             dtype=torch.float32,
         )
         return x_noisy, label, onset, meta
 
     def __getitem__(self, index: int):
         rng = self._rng_from_index(index)
+        y_native = int(self.Y[index].item())
+        if y_native == 2:
+            x_raw = self.X[index].clone()
+            random_shift = (
+                int(rng.integers(self.random_shift_min, self.random_shift_max + 1))
+                if self.random_shift_max > self.random_shift_min
+                else self.random_shift_min
+            )
+            clean_x = self._extract_window_upsampled(x_raw[0], random_shift, time_scale=1.0)
+            x_out = self._finalize_waveform(clean_x)
+            label = F.one_hot(torch.tensor(2, dtype=torch.long), num_classes=self.num_classes).float()
+            onset = make_onset_gaussian(self.onset_length, None)
+            meta = torch.tensor([2.0, -1.0, 0.0, 1.0], dtype=torch.float32)
+            return x_out, label, onset, meta
+
         roll = float(rng.random())
 
         if roll < self.noise_class_prob:
@@ -821,13 +898,13 @@ class PolarityEvalDataset(_PolarityAugmentationMixin, Dataset):
             if roll < p_pure:
                 x = self._make_pure_synthetic_noise(self.signal_length, rng=rng)
                 label = F.one_hot(torch.tensor(2, dtype=torch.long), num_classes=self.num_classes).float()
-                onset = make_onset_gaussian(self.signal_length, None)
+                onset = make_onset_gaussian(self.onset_length, None)
                 meta = torch.tensor([2.0, -1.0, 0.0, 1.0], dtype=torch.float32)
                 return x, label, onset, meta
             if roll < p_coda:
                 x = self._make_coda_only_noise(self.signal_length, exclude_index=index, rng=rng)
                 label = F.one_hot(torch.tensor(2, dtype=torch.long), num_classes=self.num_classes).float()
-                onset = make_onset_gaussian(self.signal_length, None)
+                onset = make_onset_gaussian(self.onset_length, None)
                 meta = torch.tensor([2.0, -1.0, 1.0, 1.0], dtype=torch.float32)
                 return x, label, onset, meta
 

@@ -32,8 +32,16 @@ def enable_mc_dropout(model: nn.Module) -> None:
             m.train()
 
 
-def extract_cls_attention(model: nn.Module, target_len: int | None = None) -> np.ndarray | None:
-    """Extract normalized ``CLS -> time`` attention curve from the last Transformer layer."""
+def extract_cls_attention(
+    model: nn.Module,
+    target_len: int | None = None,
+    scale_idx: int = 1,
+) -> np.ndarray | None:
+    """Extract normalized ``CLS -> time`` attention curve from the last Transformer layer.
+
+    When ``model.render_mode == 'multi_scale'``, slices out the requested perspective band
+    (``0=Macro, 1=Medium, 2=Micro``) so the attention aligns cleanly with that scale's time axis.
+    """
     attns = getattr(model, "last_attention_weights", None)
     if not attns:
         return None
@@ -44,6 +52,12 @@ def extract_cls_attention(model: nn.Module, target_len: int | None = None) -> np
     if avg_attn.shape[0] <= 1:
         return None
     scores = avg_attn[0, 1:]  # CLS -> time tokens
+    if getattr(model, "render_mode", "multi_gain") == "multi_scale":
+        n_bands = int(getattr(model, "n_bands", 3))
+        if n_bands > 0 and scores.numel() % n_bands == 0:
+            t_band = scores.numel() // n_bands
+            b = max(0, min(int(scale_idx), n_bands - 1))
+            scores = scores[b * t_band : (b + 1) * t_band]
     mn, mx = float(scores.min().item()), float(scores.max().item())
     if mx > mn:
         scores = (scores - mn) / (mx - mn)
