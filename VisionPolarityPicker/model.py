@@ -246,8 +246,8 @@ class VisionPolarityPicker(nn.Module):
         macro_len: int = 800,
         med_len: int = 256,
         micro_len: int = 128,
-        gain_micro: float = 1.0,
-        noise_floor_k: float = 2.5,
+        gain_micro: float = 2.0,
+        noise_floor_k: float = 0.0,
         stroke: float = 0.85,
         fill_alpha: float = 0.55,
         fpn_dim: int = 128,
@@ -533,13 +533,14 @@ def create_model(
     macro_len: int = 800,
     med_len: int = 256,
     micro_len: int = 128,
-    gain_micro: float = 1.0,
-    noise_floor_k: float = 2.5,
+    gain_micro: float = 2.0,
+    noise_floor_k: float = 0.0,
     fpn_dim: int = 128,
     transformer_layers: int = 2,
     transformer_heads: int = 4,
     dropout_rate: float = 0.25,
     use_onset_head: bool = True,
+    drop_path_rate: float = 0.1,
 ) -> VisionPolarityPicker:
     """Factory function to build a ``VisionPolarityPicker`` instance."""
     return VisionPolarityPicker(
@@ -561,4 +562,5 @@ def create_model(
         transformer_heads=transformer_heads,
         dropout_rate=dropout_rate,
         use_onset_head=use_onset_head,
+        drop_path_rate=drop_path_rate,
     )

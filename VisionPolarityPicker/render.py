@@ -292,11 +292,11 @@ class MultiScaleWiggleRenderer(MultiGainWiggleRenderer):
     - **Band 1 — Medium Arrival (default 1.28 s = 256 samples @ 200 Hz, 1x unclipped):**
       Preserves exact relative amplitude between pre-arrival fluctuations and the main
       first half-cycle without clipping distortion.
-    - **Band 2 — Micro Zoom (default 0.64 s = 128 samples @ 200 Hz, default 1.0x unclipped):**
-      Pure temporal zoom magnifying sharp first breaks while preserving true amplitude
-      ratios (no flat-top clipping of the main pulse).
+    - **Band 2 — Micro Zoom (default 0.64 s = 128 samples @ 200 Hz, default 2.0x gain):**
+      Zooms in on the arrival to magnify small emergent first breaks while Macro and
+      Medium preserve unclipped full-amplitude context.
 
-    When ``noise_floor_k > 0`` (default ``2.5``), estimates the robust pre-arrival noise
+    When ``noise_floor_k > 0`` (opt-in, default ``0.0``), estimates the robust pre-arrival noise
     level ``sigma_pre = 1.4826 * median(|wf_pre|)`` strictly causally from the pre-arrival
     Macro window ``[0.10*L, 0.41*L]`` (``[-1.60 s, -0.36 s]`` for ``L=800``), shades the
     ``±k * sigma_pre`` corridor in neutral gray, and activates red/blue polarity fill only
@@ -312,9 +312,9 @@ class MultiScaleWiggleRenderer(MultiGainWiggleRenderer):
         macro_len: int = 800,
         med_len: int = 256,
         micro_len: int = 128,
-        gain_micro: float = 1.0,
+        gain_micro: float = 2.0,
         micro_floor_frac: float = 0.35,
-        noise_floor_k: float = 2.5,
+        noise_floor_k: float = 0.0,
         noise_floor_max: float = 0.70,
         stroke: float = 0.85,
         fill_alpha: float = 0.55,

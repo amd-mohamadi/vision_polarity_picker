@@ -12,6 +12,7 @@ Features:
 from __future__ import annotations
 
 import argparse
+import copy
 import csv
 import json
 import math
@@ -40,8 +41,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--render-mode", type=str, default="multi_gain", choices=["multi_gain", "multi_scale"])
     p.add_argument("--band2-mode", type=str, default="causal_diff", choices=["causal_diff", "high_gain", "local_norm"])
     p.add_argument("--gain-mid", type=float, default=5.0)
-    p.add_argument("--gain-micro", type=float, default=1.0, help="Gain for Micro zoom band in multi_scale mode (1.0 = unclipped)")
-    p.add_argument("--noise-floor-k", type=float, default=2.5, help="Causal pre-arrival MAD noise-floor multiplier in multi_scale renderer (0 = disable)")
+    p.add_argument("--gain-micro", type=float, default=2.0, help="Gain for Micro zoom band in multi_scale mode")
+    p.add_argument("--noise-floor-k", type=float, default=0.0, help="Causal pre-arrival MAD noise-floor multiplier in multi_scale renderer (0 = disable)")
     p.add_argument("--pre-ring-prob", type=float, default=0.0, help="Probability of zero-phase bandpass pre-ringing augmentation during training")
     p.add_argument("--preserve-iters", type=int, default=4, help="Sign-preservation decay iterations in GPU augmentor (lower lets pre-arrival ripples survive)")
     p.add_argument("--img-h", type=int, default=192)
@@ -50,6 +51,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--transformer-layers", type=int, default=2)
     p.add_argument("--transformer-heads", type=int, default=4)
     p.add_argument("--dropout", type=float, default=0.25)
+    p.add_argument("--drop-path-rate", type=float, default=0.15, help="Stochastic depth drop-path rate for 2D backbone")
     p.add_argument("--no-onset-head", action="store_true")
 
     # Loss & noisy-label robustness
@@ -74,11 +76,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--batch-size", type=int, default=128)
     p.add_argument("--lr", type=float, default=3e-4, help="Peak learning rate for FPN/Transformer heads")
     p.add_argument("--backbone-lr-scale", type=float, default=0.25, help="Backbone LR multiplier")
-    p.add_argument("--weight-decay", type=float, default=1e-2)
-    p.add_argument("--warmup-epochs", type=int, default=2)
+    p.add_argument("--weight-decay", type=float, default=3e-2)
+    p.add_argument("--ema-decay", type=float, default=0.999, help="Exponential Moving Average decay (0 to disable)")
+    p.add_argument("--warmup-epochs", type=float, default=1.0, help="Linear warmup duration in epochs (fractional allowed)")
     p.add_argument("--patience", type=int, default=7)
-    p.add_argument("--num-workers", type=int, default=4)
+    p.add_argument("--num-workers", type=int, default=0)
     p.add_argument("--max-samples", type=int, default=None)
+    p.add_argument("--val-max-samples", type=int, default=None, help="Max validation traces per epoch (default: 50000 or max_samples//5)")
     p.add_argument("--min-snr", type=float, default=None, help="Optional minimum SNR filter if HDF5 has 'snr' dataset")
     p.add_argument("--augment-device", type=str, default="auto", choices=["auto", "gpu", "cpu"])
     p.add_argument("--compile", action="store_true", help="Compile model with torch.compile for faster GPU training")
@@ -92,6 +96,30 @@ def set_seed(seed: int) -> None:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
+
+
+class ModelEMA:
+    """Exponential Moving Average of model weights with warmup-adaptive decay."""
+
+    def __init__(self, model: torch.nn.Module, decay: float = 0.999):
+        self.module = copy.deepcopy(model).eval()
+        for p in self.module.parameters():
+            p.requires_grad_(False)
+        self.decay = float(decay)
+        self.updates = 0
+
+    @torch.no_grad()
+    def update(self, model: torch.nn.Module) -> None:
+        self.updates += 1
+        d = min(self.decay, (1.0 + self.updates) / (10.0 + self.updates))
+        ema_sd = self.module.state_dict()
+        src_sd = model.state_dict()
+        for k, ema_v in ema_sd.items():
+            src_v = src_sd[k].detach()
+            if ema_v.is_floating_point():
+                ema_v.mul_(d).add_(src_v.to(dtype=ema_v.dtype), alpha=1.0 - d)
+            else:
+                ema_v.copy_(src_v)
 
 
 @torch.no_grad()
@@ -208,10 +236,15 @@ def main() -> None:
     print(
         f"Device: {device} | AMP: {amp_dtype} | Backbone: {args.backbone} | Render: {args.render_mode} | "
         f"AugDevice: {'gpu' if use_gpu_aug else 'cpu'} | AugMode: {aug_mode_str} | "
-        f"RawNoise: {args.include_raw_noise}"
+        f"EMA: {args.ema_decay} | DropPath: {args.drop_path_rate} | RawNoise: {args.include_raw_noise}"
     )
 
-    val_max = (args.max_samples // 5) if args.max_samples else None
+    if args.val_max_samples is not None:
+        val_max: int | None = args.val_max_samples
+    elif args.max_samples is not None:
+        val_max = min(50000, max(1000, args.max_samples // 5))
+    else:
+        val_max = 50000
     if use_gpu_aug:
         train_ds = RawPolarityDataset(
             h5_path=args.train_h5,
@@ -398,9 +431,11 @@ def main() -> None:
         transformer_layers=args.transformer_layers,
         transformer_heads=args.transformer_heads,
         dropout_rate=args.dropout,
+        drop_path_rate=args.drop_path_rate,
         use_onset_head=not args.no_onset_head,
     )
     raw_model = create_model(**model_cfg).to(device)
+    ema = ModelEMA(raw_model, decay=args.ema_decay) if args.ema_decay > 0.0 else None
     n_params = sum(p.numel() for p in raw_model.parameters())
     print(f"Model parameters: {n_params / 1e6:.2f}M")
 
@@ -420,10 +455,15 @@ def main() -> None:
     )
     train_model = torch.compile(raw_model) if (args.compile and device.type == "cuda") else raw_model
 
-    def lr_lambda(epoch: int) -> float:
-        if epoch < args.warmup_epochs:
-            return float(epoch + 1) / float(max(1, args.warmup_epochs))
-        prog = (epoch - args.warmup_epochs) / float(max(1, args.epochs - args.warmup_epochs))
+    steps_per_epoch = max(1, len(train_loader))
+    total_steps = max(1, args.epochs * steps_per_epoch)
+    warmup_steps = int(round(max(0.0, args.warmup_epochs) * steps_per_epoch))
+
+    def lr_lambda(step: int) -> float:
+        if warmup_steps > 0 and step < warmup_steps:
+            return 0.05 + 0.95 * float(step + 1) / float(warmup_steps)
+        denom = max(1, total_steps - warmup_steps)
+        prog = min(1.0, float(max(0, step - warmup_steps)) / float(denom))
         return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog))
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
@@ -479,13 +519,17 @@ def main() -> None:
                 torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
                 optimizer.step()
 
+            if ema is not None:
+                ema.update(raw_model)
+            scheduler.step()
+
             running_loss += float(loss.item())
             n_steps += 1
 
-        scheduler.step()
         train_loss = running_loss / max(1, n_steps)
+        eval_model = ema.module if ema is not None else raw_model
         val_m, val_logits, val_true = evaluate_loader(
-            raw_model, val_loader, criterion, device, amp_dtype, val_aug=val_aug, val_seed=args.seed
+            eval_model, val_loader, criterion, device, amp_dtype, val_aug=val_aug, val_seed=args.seed
         )
         elapsed = time.time() - t0
         lr_head = optimizer.param_groups[1]["lr"]
@@ -521,7 +565,7 @@ def main() -> None:
             torch.save(
                 {
                     "model_config": model_cfg,
-                    "state_dict": raw_model.state_dict(),
+                    "state_dict": eval_model.state_dict(),
                     "temperature": cal_temp,
                     "epoch": epoch,
                     "val_metrics": val_m,
