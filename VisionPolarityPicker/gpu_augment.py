@@ -414,7 +414,11 @@ class GPUPolarityAugmentor(nn.Module):
         env_short = active * rise * torch.exp(-torch.clamp(dt, min=0.0) / tau_short)
 
         tau_long = self._uniform((B, 1), 80.0, 260.0, device, gen)
-        env_long = torch.exp(-t / tau_long)
+        # Anchor decay window to at most 256 samples before the pick so long 800-sample
+        # multi-scale windows never blow up at t=0 after pre-pick RMS normalization.
+        t_long_start = torch.clamp(p_pick.unsqueeze(1) - 256.0, min=0.0)
+        t_long_rel = torch.clamp(t - t_long_start, min=0.0)
+        env_long = torch.exp(-t_long_rel / tau_long)
         env_sig = torch.where(use_onset_env.unsqueeze(1), env_short, env_long)
 
         coda_sig = coda * env_sig

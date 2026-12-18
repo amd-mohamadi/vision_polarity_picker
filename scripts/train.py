@@ -84,6 +84,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--max-samples", type=int, default=None)
     p.add_argument("--val-max-samples", type=int, default=None, help="Max validation traces per epoch (default: 50000 or max_samples//5)")
     p.add_argument("--min-snr", type=float, default=None, help="Optional minimum SNR filter if HDF5 has 'snr' dataset")
+    p.add_argument("--init-from", type=str, default=None, help="Optional checkpoint path to warm-start model weights")
     p.add_argument("--augment-device", type=str, default="auto", choices=["auto", "gpu", "cpu"])
     p.add_argument("--compile", action="store_true", help="Compile model with torch.compile for faster GPU training")
     p.add_argument("--amp", type=str, default="bf16", choices=["bf16", "fp16", "none"])
@@ -99,7 +100,7 @@ def set_seed(seed: int) -> None:
 
 
 class ModelEMA:
-    """Exponential Moving Average of model weights with warmup-adaptive decay."""
+    """Exponential Moving Average of model weights with fused foreach updates."""
 
     def __init__(self, model: torch.nn.Module, decay: float = 0.999):
         self.module = copy.deepcopy(model).eval()
@@ -107,19 +108,51 @@ class ModelEMA:
             p.requires_grad_(False)
         self.decay = float(decay)
         self.updates = 0
+        self._ema_floats: list[torch.Tensor] = []
+        self._src_floats: list[torch.Tensor] = []
+        self._ema_other: list[torch.Tensor] = []
+        self._src_other: list[torch.Tensor] = []
+        ema_sd = self.module.state_dict()
+        src_sd = model.state_dict()
+        for k, ema_v in ema_sd.items():
+            src_v = src_sd[k].detach()
+            if ema_v.is_floating_point() and ema_v.dtype == src_v.dtype:
+                self._ema_floats.append(ema_v)
+                self._src_floats.append(src_v)
+            else:
+                self._ema_other.append(ema_v)
+                self._src_other.append(src_v)
 
     @torch.no_grad()
     def update(self, model: torch.nn.Module) -> None:
         self.updates += 1
         d = min(self.decay, (1.0 + self.updates) / (10.0 + self.updates))
-        ema_sd = self.module.state_dict()
-        src_sd = model.state_dict()
-        for k, ema_v in ema_sd.items():
-            src_v = src_sd[k].detach()
-            if ema_v.is_floating_point():
-                ema_v.mul_(d).add_(src_v.to(dtype=ema_v.dtype), alpha=1.0 - d)
-            else:
-                ema_v.copy_(src_v)
+        if self._ema_floats:
+            torch._foreach_lerp_(self._ema_floats, self._src_floats, 1.0 - d)
+        for ema_v, src_v in zip(self._ema_other, self._src_other):
+            ema_v.copy_(src_v)
+
+
+class FastTensorBatchLoader:
+    """Zero-worker vectorized batch slicer for in-RAM ``RawPolarityDataset``."""
+
+    def __init__(self, ds: RawPolarityDataset, batch_size: int, shuffle: bool = False, drop_last: bool = False):
+        self.ds = ds
+        self.batch_size = int(batch_size)
+        self.shuffle = bool(shuffle)
+        self.drop_last = bool(drop_last)
+
+    def __len__(self) -> int:
+        n = len(self.ds)
+        return (n // self.batch_size) if self.drop_last else ((n + self.batch_size - 1) // self.batch_size)
+
+    def __iter__(self):
+        n = len(self.ds)
+        perm = torch.randperm(n) if self.shuffle else None
+        limit = (n // self.batch_size) * self.batch_size if self.drop_last else n
+        for s in range(0, limit, self.batch_size):
+            idx = perm[s : s + self.batch_size] if perm is not None else slice(s, min(s + self.batch_size, n))
+            yield self.ds.X[idx], self.ds.Y[idx]
 
 
 @torch.no_grad()
@@ -407,14 +440,22 @@ def main() -> None:
         dl_workers = args.num_workers
     print(f"Train samples: {len(train_ds)} | Val samples: {len(val_ds)}")
 
-    loader_kwargs = dict(
-        num_workers=dl_workers,
-        pin_memory=(device.type == "cuda"),
-        persistent_workers=(dl_workers > 0),
-    )
-    train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, drop_last=True, **loader_kwargs)
     val_bs = min(1024, args.batch_size * 2) if device.type == "cuda" else args.batch_size
-    val_loader = DataLoader(val_ds, batch_size=val_bs, shuffle=False, **loader_kwargs)
+    if use_gpu_aug and dl_workers == 0:
+        train_loader: DataLoader | FastTensorBatchLoader = FastTensorBatchLoader(
+            train_ds, batch_size=args.batch_size, shuffle=True, drop_last=True
+        )
+        val_loader: DataLoader | FastTensorBatchLoader = FastTensorBatchLoader(
+            val_ds, batch_size=val_bs, shuffle=False, drop_last=False
+        )
+    else:
+        loader_kwargs = dict(
+            num_workers=dl_workers,
+            pin_memory=(device.type == "cuda"),
+            persistent_workers=(dl_workers > 0),
+        )
+        train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, drop_last=True, **loader_kwargs)
+        val_loader = DataLoader(val_ds, batch_size=val_bs, shuffle=False, **loader_kwargs)
 
     model_cfg = dict(
         backbone_name=args.backbone,
@@ -435,6 +476,11 @@ def main() -> None:
         use_onset_head=not args.no_onset_head,
     )
     raw_model = create_model(**model_cfg).to(device)
+    if args.init_from:
+        init_ckpt = torch.load(args.init_from, map_location="cpu", weights_only=False)
+        init_sd = init_ckpt["state_dict"] if isinstance(init_ckpt, dict) and "state_dict" in init_ckpt else init_ckpt
+        raw_model.load_state_dict(init_sd)
+        print(f"Warm-started weights from: {args.init_from}")
     ema = ModelEMA(raw_model, decay=args.ema_decay) if args.ema_decay > 0.0 else None
     n_params = sum(p.numel() for p in raw_model.parameters())
     print(f"Model parameters: {n_params / 1e6:.2f}M")
@@ -525,6 +571,13 @@ def main() -> None:
 
             running_loss += float(loss.item())
             n_steps += 1
+            if steps_per_epoch >= 400 and n_steps % max(1, steps_per_epoch // 4) == 0 and n_steps < steps_per_epoch:
+                pct = int(round(100.0 * n_steps / steps_per_epoch))
+                print(
+                    f"  [Ep {epoch:02d} | {pct:2d}% | {n_steps}/{steps_per_epoch} | "
+                    f"tr_loss={running_loss / n_steps:.4f} | {time.time() - t0:.1f}s]",
+                    flush=True,
+                )
 
         train_loss = running_loss / max(1, n_steps)
         eval_model = ema.module if ema is not None else raw_model
