@@ -416,26 +416,28 @@ def test_multi_scale_renderer_and_cross_scale_model():
     assert img_pos.shape == (4, 3, 120, 256)
     assert torch.all(torch.isfinite(img_pos))
 
-    # Exact symmetry when pos_color == neg_color (including causal noise-floor gating)
-    sym_renderer = MultiScaleWiggleRenderer(
-        img_h=120,
-        img_w=256,
-        gain_micro=1.0,
-        noise_floor_k=2.5,
-        pos_color=(0.5, 0.5, 0.5),
-        neg_color=(0.5, 0.5, 0.5),
-        normalize=False,
-    )
-    a = sym_renderer(wf)
-    b = sym_renderer(-wf)
-    bh = 40
-    for band in range(3):
-        # Skip divider line at row 0 of bands 1 and 2
-        r0 = band * bh + (1 if band > 0 else 0)
-        r1 = (band + 1) * bh - (1 if band > 0 else 0)
-        fa = a[:, :, r0:r1, :]
-        fb = torch.flip(b[:, :, r0:r1, :], dims=[2])
-        torch.testing.assert_close(fa, fb, atol=1e-4, rtol=1e-4)
+    # Exact symmetry when pos_color == neg_color (across micro+NFG, causal_area, signed_energy)
+    for b2t, nfk in [("micro", 2.5), ("causal_area", 0.0), ("signed_energy", 0.0)]:
+        sym_renderer = MultiScaleWiggleRenderer(
+            img_h=120,
+            img_w=256,
+            gain_micro=1.0,
+            band2_type=b2t,
+            noise_floor_k=nfk,
+            pos_color=(0.5, 0.5, 0.5),
+            neg_color=(0.5, 0.5, 0.5),
+            normalize=False,
+        )
+        a = sym_renderer(wf)
+        b = sym_renderer(-wf)
+        bh = 40
+        for band in range(3):
+            # Skip divider line at row 0 of bands 1 and 2
+            r0 = band * bh + (1 if band > 0 else 0)
+            r1 = (band + 1) * bh - (1 if band > 0 else 0)
+            fa = a[:, :, r0:r1, :]
+            fb = torch.flip(b[:, :, r0:r1, :], dims=[2])
+            torch.testing.assert_close(fa, fb, atol=1e-4, rtol=1e-4)
 
     # 2. GPUPolarityAugmentor with 800-sample macro window, pre-ringing & 256-sample Medium onset target
     X, Y = _make_synthetic_catalog(n=16, seed=11)

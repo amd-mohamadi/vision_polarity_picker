@@ -42,6 +42,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--band2-mode", type=str, default="causal_diff", choices=["causal_diff", "high_gain", "local_norm"])
     p.add_argument("--gain-mid", type=float, default=5.0)
     p.add_argument("--gain-micro", type=float, default=2.0, help="Gain for Micro zoom band in multi_scale mode")
+    p.add_argument("--ms-band2", type=str, default="causal_area", choices=["micro", "causal_area", "signed_energy"], help="Band 2 view in multi_scale renderer")
     p.add_argument("--noise-floor-k", type=float, default=0.0, help="Causal pre-arrival MAD noise-floor multiplier in multi_scale renderer (0 = disable)")
     p.add_argument("--pre-ring-prob", type=float, default=0.0, help="Probability of zero-phase bandpass pre-ringing augmentation during training")
     p.add_argument("--preserve-iters", type=int, default=4, help="Sign-preservation decay iterations in GPU augmentor (lower lets pre-arrival ripples survive)")
@@ -467,6 +468,7 @@ def main() -> None:
         gain_mid=args.gain_mid,
         band2_mode=args.band2_mode,
         gain_micro=args.gain_micro,
+        ms_band2=args.ms_band2,
         noise_floor_k=args.noise_floor_k,
         fpn_dim=args.fpn_dim,
         transformer_layers=args.transformer_layers,

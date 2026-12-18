@@ -314,6 +314,8 @@ class MultiScaleWiggleRenderer(MultiGainWiggleRenderer):
         micro_len: int = 128,
         gain_micro: float = 2.0,
         micro_floor_frac: float = 0.35,
+        band2_type: str = "micro",
+        area_alpha: float = 0.90,
         noise_floor_k: float = 0.0,
         noise_floor_max: float = 0.70,
         stroke: float = 0.85,
@@ -338,14 +340,20 @@ class MultiScaleWiggleRenderer(MultiGainWiggleRenderer):
             ink_color=ink_color,
             normalize=normalize,
         )
+        if band2_type not in ("micro", "causal_area", "signed_energy"):
+            raise ValueError(f"Unsupported multi_scale band2_type={band2_type!r}")
         self.macro_len = int(macro_len)
         self.med_len = int(med_len)
         self.micro_len = int(micro_len)
         self.gain_micro = float(gain_micro)
         self.micro_floor_frac = float(micro_floor_frac)
+        self.band2_type = str(band2_type)
+        self.area_alpha = float(area_alpha)
         self.noise_floor_k = float(noise_floor_k)
         self.noise_floor_max = float(noise_floor_max)
         self._last_denoms: torch.Tensor | None = None
+        k_area = (self.area_alpha ** torch.arange(64, dtype=torch.float32)).flip(0).view(1, 1, 64)
+        self.register_buffer("causal_area_kernel", k_area, persistent=False)
 
     @staticmethod
     def _center_crop(wf: torch.Tensor, target_len: int) -> torch.Tensor:
@@ -382,17 +390,32 @@ class MultiScaleWiggleRenderer(MultiGainWiggleRenderer):
         med_pk = med_rs.abs().amax(dim=-1, keepdim=True)
         b1 = torch.where(med_pk > eps, med_rs / (med_pk + eps), torch.zeros_like(med_rs)).clamp(-1.0, 1.0)
 
-        micro_pk = micro_rs.abs().amax(dim=-1, keepdim=True)
-        denom_micro = torch.maximum(micro_pk, self.micro_floor_frac * med_pk)
-        b2 = torch.where(denom_micro > eps, micro_rs / (denom_micro + eps), torch.zeros_like(micro_rs))
-        b2 = (b2 * self.gain_micro).clamp(-1.0, 1.0)
+        if self.band2_type == "causal_area":
+            pre_len = max(8, self.img_w // 4)
+            med_c = med_rs - med_rs[:, :pre_len].mean(dim=-1, keepdim=True)
+            k_len = self.causal_area_kernel.shape[-1]
+            u = F.conv1d(F.pad(med_c.unsqueeze(1), (k_len - 1, 0)), self.causal_area_kernel).squeeze(1)
+            u_pk = u.abs().amax(dim=-1, keepdim=True)
+            b2 = torch.where(u_pk > eps, u / (u_pk + eps), torch.zeros_like(u)).clamp(-1.0, 1.0)
+            denom_b2 = med_pk.clamp(min=eps)
+        elif self.band2_type == "signed_energy":
+            se = b1 * b1.abs()
+            se_pk = se.abs().amax(dim=-1, keepdim=True)
+            b2 = torch.where(se_pk > eps, se / (se_pk + eps), torch.zeros_like(se)).clamp(-1.0, 1.0)
+            denom_b2 = med_pk.clamp(min=eps)
+        else:
+            micro_pk = micro_rs.abs().amax(dim=-1, keepdim=True)
+            denom_micro = torch.maximum(micro_pk, self.micro_floor_frac * med_pk)
+            b2 = torch.where(denom_micro > eps, micro_rs / (denom_micro + eps), torch.zeros_like(micro_rs))
+            b2 = (b2 * self.gain_micro).clamp(-1.0, 1.0)
+            denom_b2 = (denom_micro / max(self.gain_micro, eps)).clamp(min=eps)
 
         # Save per-band amplitude scale (unit in raw wf -> band coord) for noise-floor corridor
         self._last_denoms = torch.stack(
             [
                 macro_pk.clamp(min=eps),
                 med_pk.clamp(min=eps),
-                (denom_micro / max(self.gain_micro, eps)).clamp(min=eps),
+                denom_b2,
             ],
             dim=1,
         )  # (B, 3, 1)

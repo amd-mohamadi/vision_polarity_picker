@@ -154,11 +154,17 @@ def fit_temperature(
     labels: np.ndarray | torch.Tensor,
     init_temp: float = 1.0,
     max_iter: int = 100,
+    min_temp: float = 1.0,
 ) -> float:
-    """Fit post-hoc softmax temperature minimizing NLL on a calibration split."""
+    """Fit post-hoc softmax temperature minimizing NLL on a calibration split.
+
+    Defaults to ``min_temp=1.0`` so temperature scaling cools overconfident logits
+    without sharpening a label-smoothed model into overconfident errors.
+    """
     logits_t = torch.as_tensor(logits, dtype=torch.float32)
     labels_t = torch.as_tensor(labels, dtype=torch.long)
 
+    lo_t = float(max(min_temp, 0.05))
     log_temp = nn.Parameter(torch.tensor(float(np.log(max(init_temp, 1e-3))), dtype=torch.float32))
     opt = torch.optim.LBFGS([log_temp], lr=0.1, max_iter=max_iter, line_search_fn="strong_wolfe")
 
@@ -170,7 +176,7 @@ def fit_temperature(
         return loss
 
     opt.step(closure)
-    return float(torch.exp(log_temp).clamp(min=0.05, max=20.0).item())
+    return float(torch.exp(log_temp).clamp(min=lo_t, max=20.0).item())
 
 
 def compute_ece(
